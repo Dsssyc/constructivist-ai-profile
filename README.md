@@ -37,6 +37,8 @@ jobs:
         with:
           output: assets/constructivist_profile.svg
           # config: profile.toml
+          # signature_output: dist/signature.svg,dist/signature.png # 可选：680x180 论坛三幕破框动态 SVG 签名（自动明暗双主题）与静态快照
+          # signature_dark_output: dist/signature-dark.svg          # 可选：固定暗色版动态 SVG 签名
 
       - name: Commit updated SVG
         run: |
