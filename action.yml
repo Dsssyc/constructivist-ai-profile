@@ -20,9 +20,21 @@ inputs:
     required: false
     default: ""
   output:
-    description: "Output SVG path relative to the caller workspace."
+    description: "Output SVG path relative to the caller workspace (leave empty to skip main profile banner)."
     required: false
     default: "assets/constructivist_profile.svg"
+  signature_output:
+    description: "Optional comma- or newline-separated 680x180 forum signature output path(s) (.svg animated 3-act signature, or static .png / .webp snapshot)."
+    required: false
+    default: ""
+  signature_dark_output:
+    description: "Optional comma- or newline-separated always-dark 680x180 forum signature output path(s) (.svg, .png, or .webp)."
+    required: false
+    default: ""
+  signature_theme:
+    description: "Color theme for signature_output ('auto' follows prefers-color-scheme, 'light', or 'dark')."
+    required: false
+    default: "auto"
   github_token:
     description: "GitHub token for GraphQL contribution calendar & language byte queries."
     required: false
@@ -50,10 +62,37 @@ runs:
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_CHARACTER: ${{ inputs.character }}
         INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_SIGNATURE_OUTPUT: ${{ inputs.signature_output }}
+        INPUT_SIGNATURE_DARK_OUTPUT: ${{ inputs.signature_dark_output }}
+        INPUT_SIGNATURE_THEME: ${{ inputs.signature_theme }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         ACTION_ROOT: ${{ github.action_path }}
       run: |
-        ARGS=(--owner "${INPUT_OWNER}" --output "${INPUT_OUTPUT}")
+        ARGS=(--owner "${INPUT_OWNER}")
+        if [[ -n "${INPUT_OUTPUT}" ]]; then
+          ARGS+=(--output "${INPUT_OUTPUT}")
+        fi
+        if [[ -n "${INPUT_SIGNATURE_OUTPUT}" ]]; then
+          while IFS= read -r sig_item; do
+            sig_trimmed="${sig_item#"${sig_item%%[![:space:]]*}"}"
+            sig_trimmed="${sig_trimmed%"${sig_trimmed##*[![:space:]]}"}"
+            if [[ -n "${sig_trimmed}" ]]; then
+              ARGS+=(--signature-output "${sig_trimmed}")
+            fi
+          done < <(printf '%s\n' "${INPUT_SIGNATURE_OUTPUT}" | tr ',' '\n')
+        fi
+        if [[ -n "${INPUT_SIGNATURE_DARK_OUTPUT}" ]]; then
+          while IFS= read -r sig_ditem; do
+            sig_dtrimmed="${sig_ditem#"${sig_ditem%%[![:space:]]*}"}"
+            sig_dtrimmed="${sig_dtrimmed%"${sig_dtrimmed##*[![:space:]]}"}"
+            if [[ -n "${sig_dtrimmed}" ]]; then
+              ARGS+=(--signature-dark-output "${sig_dtrimmed}")
+            fi
+          done < <(printf '%s\n' "${INPUT_SIGNATURE_DARK_OUTPUT}" | tr ',' '\n')
+        fi
+        if [[ -n "${INPUT_SIGNATURE_THEME}" ]]; then
+          ARGS+=(--signature-theme "${INPUT_SIGNATURE_THEME}")
+        fi
         if [[ -n "${INPUT_CONFIG}" ]]; then
           ARGS+=(--config "${INPUT_CONFIG}")
         fi

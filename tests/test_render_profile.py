@@ -69,6 +69,69 @@ class RenderProfileTests(unittest.TestCase):
         root = ET.fromstring(svg)
         self.assertEqual(root.attrib["viewBox"], "0 0 1040 430")
         self.assertNotIn("???", svg)
+        # Global account-centric text invariant: no character meta-titles or repo-topic tag dumps
+        self.assertIn("ada-lovelace // GitHub Profile", svg)
+        self.assertNotIn("01 · GEMINI", svg)
+        self.assertNotIn("IRIDESCENT CONSTRUCTIVISM", svg)
+
+    def test_signature_svg_680x180_tier_b_animated_and_static_modes(self) -> None:
+        st = sample_stats("ada-lovelace")
+        cfg = rp.ProfileConfig()
+        anim_svg = rp.build_signature_svg("ada-lovelace", "01_gemini", st, dt.date(2026, 12, 26), cfg)
+        root = ET.fromstring(anim_svg)
+        self.assertEqual(root.attrib["width"], "680")
+        self.assertEqual(root.attrib["height"], "180")
+        self.assertEqual(root.attrib["viewBox"], "0 0 680 180")
+        self.assertLessEqual(int(root.attrib["width"]), 700)
+        self.assertLessEqual(int(root.attrib["height"]), 220)
+        # Tier-B 3-act Follow-Cam animated SVG + auto/dark theme invariants
+        self.assertIn("@keyframes", anim_svg)
+        self.assertIn("prefers-reduced-motion", anim_svg)
+        self.assertIn("prefers-color-scheme: dark", anim_svg)
+        self.assertIn("--sc-bg:#121124", anim_svg)
+        self.assertIn("sig_sv1_00", anim_svg)
+        self.assertIn("sig_sv2_07", anim_svg)
+        self.assertIn("sig_sv3_07", anim_svg)
+        self.assertNotIn("01 · GEMINI", anim_svg)
+        self.assertNotIn("CAM 0", anim_svg)
+        self.assertNotIn("OPERATOR", anim_svg)
+        self.assertLess(len(anim_svg.encode("utf-8")), 620_000)
+
+        dark_svg = rp.build_signature_svg("ada-lovelace", "01_gemini", st, dt.date(2026, 12, 26), cfg, signature_theme="dark")
+        ET.fromstring(dark_svg)
+        self.assertNotIn("prefers-color-scheme", dark_svg)
+        self.assertIn("--sc-bg:#121124", dark_svg)
+        with self.assertRaises(ValueError):
+            rp.build_signature_svg("ada-lovelace", "01_gemini", st, dt.date(2026, 12, 26), cfg, signature_theme="neon")
+
+        # Explicit single-act static mode (--signature-pose 1..3) omits transition cels
+        for p_idx in (1, 2, 3):
+            s_static = rp.build_signature_svg("ada-lovelace", "01_gemini", st, dt.date(2026, 12, 26), cfg, pose_override=p_idx)
+            ET.fromstring(s_static)
+            self.assertNotIn("@keyframes", s_static)
+            self.assertNotIn("sig_sv1_00", s_static)
+            self.assertLess(len(s_static.encode("utf-8")), 120_000)
+
+        # Boundary guard: .gif extension MUST be rejected; .svg and raster snapshots succeed
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                rp.write_signature_output(anim_svg, Path(td) / "bad.gif")
+            svg_out = Path(td) / "sig.svg"
+            rp.write_signature_output(anim_svg, svg_out)
+            self.assertTrue(svg_out.is_file())
+            if rp._find_headless_browser() is not None:
+                png_out = Path(td) / "sig.png"
+                webp_out = Path(td) / "sig.webp"
+                rp.write_signature_output(anim_svg, png_out)
+                rp.write_signature_output(anim_svg, webp_out)
+                self.assertGreater(png_out.stat().st_size, 1000)
+                self.assertGreater(webp_out.stat().st_size, 1000)
+                # Verify PNG header dimensions == 680 x 180
+                hdr = png_out.read_bytes()[:24]
+                self.assertEqual(hdr[:8], b"\x89PNG\r\n\x1a\n")
+                w_px = int.from_bytes(hdr[16:20], "big")
+                h_px = int.from_bytes(hdr[20:24], "big")
+                self.assertEqual((w_px, h_px), (680, 180))
 
     def test_custom_wordmark_token_substitution(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -86,6 +149,139 @@ class RenderProfileTests(unittest.TestCase):
             svg = rp.build_svg("any-user", "01_gemini", sample_stats("any-user"), dt.date(2026, 12, 25), cfg)
             self.assertIn("#B166FF", svg)
             self.assertNotIn("{{ACCENT}}", svg)
+
+    def test_org_contributed_public_repos_merged_and_unrelated_filtered(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            p_cfg = Path(td) / "profile.toml"
+            p_cfg.write_text('orgs = ["world-in-progress"]\n', encoding="utf-8")
+            cfg = rp.load_profile_config(p_cfg)
+            self.assertEqual(cfg.orgs, ("world-in-progress",))
+
+            bad_cfg = Path(td) / "bad_org.toml"
+            bad_cfg.write_text('orgs = ["invalid/org!"]\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rp.load_profile_config(bad_cfg)
+
+        fake_graphql = {
+            "data": {
+                "user": {
+                    "login": "ada-lovelace",
+                    "name": "Ada",
+                    "bio": "Analytical Engines",
+                    "createdAt": "2018-01-01T00:00:00Z",
+                    "followers": {"totalCount": 42},
+                    "contributionsCollection": {"contributionCalendar": {"totalContributions": 500, "weeks": []}},
+                    "repositories": {
+                        "totalCount": 2,
+                        "nodes": [
+                            {
+                                "name": "ada-lovelace",
+                                "nameWithOwner": "ada-lovelace/ada-lovelace",
+                                "isPrivate": False,
+                                "isFork": False,
+                                "owner": {"login": "ada-lovelace"},
+                                "description": "Profile",
+                                "stargazerCount": 1,
+                                "forkCount": 0,
+                                "pushedAt": "2026-12-26",
+                                "primaryLanguage": {"name": "Markdown"},
+                                "repositoryTopics": {"nodes": []},
+                                "languages": {"edges": []},
+                            },
+                            {
+                                "name": "personal-engine",
+                                "nameWithOwner": "ada-lovelace/personal-engine",
+                                "isPrivate": False,
+                                "isFork": False,
+                                "owner": {"login": "ada-lovelace"},
+                                "description": "Personal engine",
+                                "stargazerCount": 30,
+                                "forkCount": 5,
+                                "pushedAt": "2026-12-25",
+                                "primaryLanguage": {"name": "Python"},
+                                "repositoryTopics": {"nodes": []},
+                                "languages": {"edges": [{"size": 10000, "node": {"name": "Python"}}]},
+                            },
+                        ],
+                    },
+                    "contributedTop": {
+                        "nodes": [
+                            # Member org contributed repo -> MUST be included as org/repo!
+                            {
+                                "name": "c-two",
+                                "nameWithOwner": "world-in-progress/c-two",
+                                "isPrivate": False,
+                                "isFork": False,
+                                "owner": {"login": "world-in-progress"},
+                                "description": "Distributed spatial runtime",
+                                "stargazerCount": 6,
+                                "forkCount": 1,
+                                "pushedAt": "2026-12-25",
+                                "primaryLanguage": {"name": "Rust"},
+                                "repositoryTopics": {"nodes": []},
+                                "languages": {"edges": [{"size": 25000, "node": {"name": "Rust"}}]},
+                            },
+                            # Non-member external org PR (e.g. torvalds/linux) -> MUST NOT hijack stars/languages!
+                            {
+                                "name": "linux",
+                                "nameWithOwner": "torvalds/linux",
+                                "isPrivate": False,
+                                "isFork": False,
+                                "owner": {"login": "torvalds"},
+                                "description": "Kernel",
+                                "stargazerCount": 180000,
+                                "forkCount": 50000,
+                                "pushedAt": "2026-12-26",
+                                "primaryLanguage": {"name": "C"},
+                                "repositoryTopics": {"nodes": []},
+                                "languages": {"edges": [{"size": 9999999, "node": {"name": "C"}}]},
+                            },
+                            # Private org repo -> MUST NEVER leak onto public profile!
+                            {
+                                "name": "secret-lab",
+                                "nameWithOwner": "world-in-progress/secret-lab",
+                                "isPrivate": True,
+                                "isFork": False,
+                                "owner": {"login": "world-in-progress"},
+                                "description": "Secret",
+                                "stargazerCount": 99,
+                                "forkCount": 9,
+                                "pushedAt": "2026-12-26",
+                                "primaryLanguage": {"name": "Go"},
+                                "repositoryTopics": {"nodes": []},
+                                "languages": {"edges": [{"size": 50000, "node": {"name": "Go"}}]},
+                            },
+                        ]
+                    },
+                    "contributedRecent": {"nodes": []},
+                }
+            }
+        }
+
+        def fake_http_json(url: str, token: str | None = None, payload: dict | None = None):
+            if url.endswith("/graphql"):
+                return fake_graphql
+            if "/users/ada-lovelace/orgs" in url:
+                return [{"login": "world-in-progress"}]
+            if "/orgs/world-in-progress/repos" in url:
+                return []
+            return []
+
+        with (
+            mock.patch.object(rp, "_http_json", side_effect=fake_http_json),
+            mock.patch.object(rp, "fetch_public_contribution_calendar", return_value=None),
+        ):
+            st = rp.fetch_github_stats("ada-lovelace", token="ghs_dummy")
+
+        self.assertEqual(st["own_repos"], 3)  # 2 personal + 1 contributed public member-org repo
+        self.assertEqual(st["stars"], 37)     # 1 + 30 + 6 (excludes torvalds/linux 180k & secret-lab 99)
+        self.assertEqual(st["total_forks"], 6)
+        self.assertEqual([r["name"] for r in st["top_repos"]], ["personal-engine", "world-in-progress/c-two"])
+        self.assertEqual(st["languages"][0][0], "Rust")
+        self.assertNotIn("secret-lab", str(st))
+        self.assertNotIn("linux", str(st))
 
     def test_unknown_config_key_rejected_at_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as td:

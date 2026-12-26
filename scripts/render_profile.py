@@ -25,6 +25,10 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
+import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.parse
@@ -49,7 +53,6 @@ N_PER_TRANS = 20
 @dataclasses.dataclass(frozen=True)
 class ThemeSpec:
     variant_id: str
-    title_label: str
     # Telemetry card & text tokens
     card_bg: str       # Main telemetry panel background
     card_alt: str      # Secondary corner / bar track tint on card
@@ -73,7 +76,6 @@ class ThemeSpec:
 THEMES: dict[str, ThemeSpec] = {
     "01_gemini": ThemeSpec(
         variant_id="01_gemini",
-        title_label="01 · GEMINI // IRIDESCENT CONSTRUCTIVISM",
         card_bg="#F7F6FC",
         card_alt="#E5DFF8",
         ink_primary="#111024",
@@ -98,6 +100,7 @@ class ProfileConfig:
     ribbons: tuple[str, str] | None = None
     character: str = "01_gemini"
     roster: tuple[str, ...] = DEFAULT_ROSTER
+    orgs: tuple[str, ...] = ()
 
 
 def load_profile_config(config_path: Path | None) -> ProfileConfig:
@@ -115,7 +118,7 @@ def load_profile_config(config_path: Path | None) -> ProfileConfig:
         return ProfileConfig()
 
     data = tomllib.loads(raw_toml)
-    allowed_keys = {"wordmark_svg", "ribbons", "character", "roster"}
+    allowed_keys = {"wordmark_svg", "ribbons", "character", "roster", "orgs"}
     unknown = set(data.keys()) - allowed_keys
     if unknown:
         raise ValueError(f"Unknown keys in profile config: {sorted(unknown)}")
@@ -135,7 +138,7 @@ def load_profile_config(config_path: Path | None) -> ProfileConfig:
     if "ribbons" in data and data["ribbons"]:
         r_list = [str(x).strip() for x in data["ribbons"] if str(x).strip()]
         if len(r_list) == 1:
-            ribbons_pair = (r_list[0], "OPEN SOURCE // ARCHITECTURE")
+            ribbons_pair = (r_list[0], "OPEN SOURCE  //  SOFTWARE")
         elif len(r_list) >= 2:
             ribbons_pair = (r_list[0], r_list[1])
 
@@ -147,11 +150,24 @@ def load_profile_config(config_path: Path | None) -> ProfileConfig:
     if not roster or any(v not in ALL_VARIANTS for v in roster):
         raise ValueError(f"roster entries must be non-empty subset of {ALL_VARIANTS}, got {roster!r}")
 
+    raw_orgs = data.get("orgs", ())
+    if not isinstance(raw_orgs, list | tuple):
+        raise ValueError(f"orgs must be a list of GitHub organization names, got {raw_orgs!r}")
+    orgs_list: list[str] = []
+    for item in raw_orgs:
+        org_s = str(item).strip()
+        if not org_s:
+            continue
+        if not OWNER_RE.match(org_s):
+            raise ValueError(f"Invalid GitHub organization login in orgs: {org_s!r}")
+        orgs_list.append(org_s)
+
     return ProfileConfig(
         wordmark_svg_content=wm_content,
         ribbons=ribbons_pair,
         character=character,
         roster=roster,
+        orgs=tuple(orgs_list),
     )
 
 
@@ -596,9 +612,16 @@ def _http_json(url: str, token: str | None = None, payload: dict[str, Any] | Non
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(2):
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if attempt == 0 and exc.code in (502, 503, 504):
+                time.sleep(1.5)
+                continue
+            raise
 
 
 LVL_ENUM_BY_INT = {
@@ -729,53 +752,287 @@ def fetch_public_contribution_calendar(owner: str) -> dict[str, Any] | None:
         return None
 
 
-def fetch_github_stats(owner: str, token: str | None = None) -> dict[str, Any]:
-    """Fetch orthogonal GitHub profile telemetry with 1:1 public profile contribution calendar."""
+def _discover_user_orgs(owner: str, token: str | None, extra_orgs: tuple[str, ...]) -> list[str]:
+    """Discover public organization memberships via REST `/users/<owner>/orgs` + optional explicit `orgs`."""
+    seen: dict[str, str] = {}
+    for eo in extra_orgs:
+        if eo and eo.lower() != owner.lower():
+            seen[eo.lower()] = eo
+    q_owner = urllib.parse.quote(owner)
+    try:
+        page = 1
+        while True:
+            pub_orgs = _http_json(f"https://api.github.com/users/{q_owner}/orgs?per_page=100&page={page}", token=token)
+            if not isinstance(pub_orgs, list) or not pub_orgs:
+                break
+            for o in pub_orgs:
+                lg = str((o or {}).get("login") or "").strip()
+                if lg and lg.lower() != owner.lower() and lg.lower() not in seen:
+                    seen[lg.lower()] = lg
+            if len(pub_orgs) < 100:
+                break
+            page += 1
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+        pass
+    return list(seen.values())
+
+
+def _repo_has_contributor(full_name: str, owner_lc: str, token: str | None) -> bool:
+    q_parts = "/".join(urllib.parse.quote(seg) for seg in full_name.split("/", 1))
+    try:
+        page = 1
+        while True:
+            url = f"https://api.github.com/repos/{q_parts}/contributors?per_page=100&page={page}"
+            headers = {"Accept": "application/vnd.github+json", "User-Agent": "constructivist-ai-profile/1.0"}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status == 204:
+                    return False
+                items = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(items, list) or not items:
+                return False
+            if any(str((c or {}).get("login") or "").lower() == owner_lc for c in items):
+                return True
+            if len(items) < 100:
+                return False
+            page += 1
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+        return False
+
+
+def _discover_contributed_org_repos_rest(
+    owner: str, org_logins: list[str], token: str | None, already_known_lc: set[str] | None = None
+) -> list[dict[str, Any]]:
+    """Return non-fork PUBLIC repositories inside `org_logins` to which `owner` has contributed code."""
+    if not org_logins:
+        return []
+    from concurrent.futures import ThreadPoolExecutor
+
+    owner_lc = owner.lower()
+    known_lc = set(already_known_lc or ())
+    candidates: list[dict[str, Any]] = []
+
+    for org in org_logins:
+        q_org = urllib.parse.quote(org)
+        try:
+            page = 1
+            while True:
+                batch = _http_json(
+                    f"https://api.github.com/orgs/{q_org}/repos?type=public&per_page=100&page={page}",
+                    token=token,
+                )
+                if not isinstance(batch, list) or not batch:
+                    break
+                for r in batch:
+                    if not isinstance(r, dict) or r.get("fork") or r.get("private"):
+                        continue
+                    fn = str(r.get("full_name") or "")
+                    if fn and fn.lower() not in known_lc:
+                        candidates.append(r)
+                if len(batch) < 100:
+                    break
+                page += 1
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+            continue
+
+    if not candidates:
+        return []
+
+    # When unauthenticated and candidate count exceeds safe core quota, pre-seed via 2 Search API queries
+    if token is None and len(candidates) > 42:
+        matched_lc: set[str] = set()
+        for kind in ("commits", "issues"):
+            for org in org_logins:
+                q_str = urllib.parse.quote(f"author:{owner} org:{org}")
+                try:
+                    sr = _http_json(f"https://api.github.com/search/{kind}?q={q_str}&per_page=100", token=None)
+                    for it in (sr.get("items") or []):
+                        if kind == "commits":
+                            fn = str(((it.get("repository") or {}).get("full_name")) or "")
+                        else:
+                            fn = str(it.get("repository_url") or "").split("/repos/")[-1]
+                        if fn:
+                            matched_lc.add(fn.lower())
+                except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+                    pass
+        return [r for r in candidates if str(r.get("full_name") or "").lower() in matched_lc]
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        flags = list(
+            ex.map(lambda r: _repo_has_contributor(str(r.get("full_name") or ""), owner_lc, token), candidates)
+        )
+    return [r for r, ok in zip(candidates, flags) if ok]
+
+
+def _batch_graphql_repo_languages(
+    full_names: list[str], token: str
+) -> dict[str, list[tuple[str, int]]]:
+    """Fetch exact linguist language byte maps for multiple `owner/name` repos in one aliased GraphQL query."""
+    out: dict[str, list[tuple[str, int]]] = {}
+    for start in range(0, len(full_names), 40):
+        chunk = full_names[start : start + 40]
+        fields: list[str] = []
+        alias_to_lc: dict[str, str] = {}
+        for idx, fn in enumerate(chunk):
+            if "/" not in fn:
+                continue
+            ro, rn = fn.split("/", 1)
+            alias = f"r{idx}"
+            alias_to_lc[alias] = fn.lower()
+            fields.append(
+                f'{alias}: repository(owner: {json.dumps(ro)}, name: {json.dumps(rn)}) {{ '
+                f"isPrivate languages(first: 10, orderBy: {{field: SIZE, direction: DESC}}) {{ "
+                f"edges {{ size node {{ name }} }} }} }}"
+            )
+        if not fields:
+            continue
+        q = "query { " + " ".join(fields) + " }"
+        try:
+            res = _http_json("https://api.github.com/graphql", token=token, payload={"query": q})
+            data = res.get("data") or {}
+            for alias, fn_lc in alias_to_lc.items():
+                node = data.get(alias)
+                if not node or node.get("isPrivate"):
+                    continue
+                langs: list[tuple[str, int]] = []
+                for edge in ((node.get("languages") or {}).get("edges") or []):
+                    lname = str((edge.get("node") or {}).get("name") or "")
+                    sz = int(edge.get("size") or 0)
+                    if lname and sz > 0:
+                        langs.append((lname, sz))
+                out[fn_lc] = langs
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+            continue
+    return out
+
+
+def fetch_github_stats(
+    owner: str, token: str | None = None, extra_orgs: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """Fetch orthogonal GitHub profile telemetry including contributed public source repos in user's organizations."""
     pub_cal = fetch_public_contribution_calendar(owner)
+    org_logins = _discover_user_orgs(owner, token=token, extra_orgs=extra_orgs)
+    org_set_lc = {o.lower() for o in org_logins}
+    owner_lc = owner.lower()
 
     if token:
-        query = """
-        query($login: String!) {
-          user(login: $login) {
+        repo_fragment = """
+          name
+          nameWithOwner
+          isPrivate
+          isFork
+          owner { login }
+          description
+          stargazerCount
+          forkCount
+          pushedAt
+          primaryLanguage { name }
+          repositoryTopics(first: 8) { nodes { topic { name } } }
+          languages(first: 10, orderBy: {field: SIZE, direction: DESC}) {
+            edges { size node { name } }
+          }
+        """
+        query = f"""
+        query($login: String!) {{
+          user(login: $login) {{
             login
             name
             bio
             createdAt
-            followers { totalCount }
-            contributionsCollection {
-              contributionCalendar {
+            followers {{ totalCount }}
+            contributionsCollection {{
+              contributionCalendar {{
                 totalContributions
-                weeks {
-                  contributionDays {
+                weeks {{
+                  contributionDays {{
                     date
                     contributionCount
                     contributionLevel
-                  }
-                }
-              }
-            }
-            repositories(first: 100, ownerAffiliations: OWNER, isFork: false, privacy: PUBLIC, orderBy: {field: STARGAZERS, direction: DESC}) {
+                  }}
+                }}
+              }}
+            }}
+            repositories(first: 100, ownerAffiliations: OWNER, isFork: false, privacy: PUBLIC, orderBy: {{field: STARGAZERS, direction: DESC}}) {{
               totalCount
-              nodes {
-                name
-                description
-                stargazerCount
-                forkCount
-                pushedAt
-                primaryLanguage { name }
-                repositoryTopics(first: 8) { nodes { topic { name } } }
-                languages(first: 10, orderBy: {field: SIZE, direction: DESC}) {
-                  edges { size node { name } }
-                }
-              }
-            }
-          }
-        }
+              nodes {{ {repo_fragment} }}
+            }}
+            contributedTop: repositoriesContributedTo(first: 100, includeUserRepositories: true, privacy: PUBLIC, contributionTypes: [COMMIT, PULL_REQUEST, REPOSITORY], orderBy: {{field: STARGAZERS, direction: DESC}}) {{
+              nodes {{ {repo_fragment} }}
+            }}
+            contributedRecent: repositoriesContributedTo(first: 100, includeUserRepositories: true, privacy: PUBLIC, contributionTypes: [COMMIT, PULL_REQUEST, REPOSITORY], orderBy: {{field: PUSHED_AT, direction: DESC}}) {{
+              nodes {{ {repo_fragment} }}
+            }}
+          }}
+        }}
         """
         res = _http_json("https://api.github.com/graphql", token=token, payload={"query": query, "variables": {"login": owner}})
         user = (res.get("data") or {}).get("user")
         if user:
-            repos_nodes = (user.get("repositories") or {}).get("nodes") or []
+            merged_by_fn: dict[str, dict[str, Any]] = {}
+            for r in ((user.get("repositories") or {}).get("nodes") or []):
+                if not r or r.get("isPrivate") or r.get("isFork"):
+                    continue
+                fn = str(r.get("nameWithOwner") or f"{owner}/{r.get('name', '')}")
+                merged_by_fn[fn.lower()] = r
+
+            for field_k in ("contributedTop", "contributedRecent"):
+                for r in ((user.get(field_k) or {}).get("nodes") or []):
+                    if not r or r.get("isPrivate") or r.get("isFork"):
+                        continue
+                    ro_login = str(((r.get("owner") or {}).get("login")) or "")
+                    if ro_login.lower() not in org_set_lc:
+                        continue
+                    fn = str(r.get("nameWithOwner") or f"{ro_login}/{r.get('name', '')}")
+                    merged_by_fn.setdefault(fn.lower(), r)
+
+            # Also pick up older/created contributed public repos inside user's organizations via REST + batch GraphQL linguist bytes
+            extra_rest_org_repos = _discover_contributed_org_repos_rest(
+                owner, org_logins, token=token, already_known_lc=set(merged_by_fn.keys())
+            )
+            extra_langs = _batch_graphql_repo_languages(
+                [str(r.get("full_name") or "") for r in extra_rest_org_repos], token=token
+            )
+            for r in extra_rest_org_repos:
+                if r.get("private") or r.get("fork"):
+                    continue
+                fn = str(r.get("full_name") or "")
+                ro_login = str(((r.get("owner") or {}).get("login")) or "")
+                edges = [
+                    {"size": sz, "node": {"name": lname}}
+                    for lname, sz in extra_langs.get(fn.lower(), [])
+                ]
+                if not edges and token:
+                    q_parts = "/".join(urllib.parse.quote(seg) for seg in fn.split("/", 1))
+                    try:
+                        lmap = _http_json(f"https://api.github.com/repos/{q_parts}/languages", token=token)
+                        if isinstance(lmap, dict):
+                            edges = [
+                                {"size": int(sz), "node": {"name": str(lname)}}
+                                for lname, sz in lmap.items()
+                                if lname and int(sz or 0) > 0
+                            ]
+                    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+                        edges = []
+                merged_by_fn[fn.lower()] = {
+                    "name": str(r.get("name") or ""),
+                    "nameWithOwner": fn,
+                    "isPrivate": False,
+                    "isFork": False,
+                    "owner": {"login": ro_login},
+                    "description": str(r.get("description") or ""),
+                    "stargazerCount": int(r.get("stargazers_count") or 0),
+                    "forkCount": int(r.get("forks_count") or 0),
+                    "pushedAt": str(r.get("pushed_at") or ""),
+                    "primaryLanguage": {"name": str(r.get("language") or "CODE")},
+                    "repositoryTopics": {
+                        "nodes": [{"topic": {"name": str(t)}} for t in (r.get("topics") or []) if t]
+                    },
+                    "languages": {"edges": edges},
+                }
+
+            repos_nodes = list(merged_by_fn.values())
             total_stars = sum(int(r.get("stargazerCount") or 0) for r in repos_nodes)
             total_forks = sum(int(r.get("forkCount") or 0) for r in repos_nodes)
             lang_totals: dict[str, int] = {}
@@ -784,6 +1041,9 @@ def fetch_github_stats(owner: str, token: str | None = None) -> dict[str, Any]:
 
             for r in repos_nodes:
                 rname = str(r.get("name") or "")
+                ro_login = str(((r.get("owner") or {}).get("login")) or owner)
+                is_self_owner = ro_login.lower() == owner_lc
+                disp_name = rname if is_self_owner else f"{ro_login}/{rname}"
                 r_topics = [
                     str(tn["topic"]["name"]).upper()
                     for tn in ((r.get("repositoryTopics") or {}).get("nodes") or [])
@@ -796,9 +1056,9 @@ def fetch_github_stats(owner: str, token: str | None = None) -> dict[str, Any]:
                     sz = int(edge.get("size") or 0)
                     if lname and sz > 0:
                         lang_totals[lname] = lang_totals.get(lname, 0) + sz
-                if rname.lower() != owner.lower():
+                if not (is_self_owner and rname.lower() == owner_lc):
                     top_repos.append({
-                        "name": rname,
+                        "name": disp_name,
                         "stars": int(r.get("stargazerCount") or 0),
                         "forks": int(r.get("forkCount") or 0),
                         "pushed_at": str(r.get("pushedAt") or ""),
@@ -829,12 +1089,16 @@ def fetch_github_stats(owner: str, token: str | None = None) -> dict[str, Any]:
                 max_day = max((int(d.get("contributionCount") or 0) for d in all_days), default=0)
                 year_contributions = int(cal.get("totalContributions") or 0)
 
+            own_personal_total = int((user.get("repositories") or {}).get("totalCount") or 0)
+            org_contrib_count = sum(
+                1 for r in repos_nodes if str(((r.get("owner") or {}).get("login")) or owner).lower() != owner_lc
+            )
             return {
                 "source": "graphql",
                 "owner": owner,
                 "bio": str(user.get("bio") or ""),
                 "followers": int((user.get("followers") or {}).get("totalCount") or 0),
-                "own_repos": int((user.get("repositories") or {}).get("totalCount") or len(repos_nodes)),
+                "own_repos": max(len(repos_nodes), own_personal_total + org_contrib_count),
                 "stars": total_stars,
                 "total_forks": total_forks,
                 "created_year": str(user.get("createdAt") or "2020")[:4],
@@ -847,11 +1111,15 @@ def fetch_github_stats(owner: str, token: str | None = None) -> dict[str, Any]:
                 "top_repos": top_repos[:6],
             }
 
-    # Zero-token public mode: public REST repos + real 1Y public contribution calendar
+    # Zero-token public mode: public REST personal repos + contributed public org repos + real 1Y public contribution calendar
     q_owner = urllib.parse.quote(owner)
     u_info = _http_json(f"https://api.github.com/users/{q_owner}", token=token)
     repos = _http_json(f"https://api.github.com/users/{q_owner}/repos?per_page=100&sort=pushed", token=token)
-    own_repos = [r for r in repos if not r.get("fork")]
+    personal_repos = [r for r in repos if not r.get("fork") and not r.get("private")]
+    known_lc = {str(r.get("full_name") or "").lower() for r in personal_repos if r.get("full_name")}
+    org_repos = _discover_contributed_org_repos_rest(owner, org_logins, token=token, already_known_lc=known_lc)
+    own_repos = personal_repos + org_repos
+
     total_stars = sum(int(r.get("stargazers_count") or 0) for r in own_repos)
     total_forks = sum(int(r.get("forks_count") or 0) for r in own_repos)
 
@@ -860,6 +1128,9 @@ def fetch_github_stats(owner: str, token: str | None = None) -> dict[str, Any]:
     top_repos = []
     for r in own_repos:
         rname = str(r.get("name") or "")
+        ro_login = str(((r.get("owner") or {}).get("login")) or owner)
+        is_self_owner = ro_login.lower() == owner_lc
+        disp_name = rname if is_self_owner else f"{ro_login}/{rname}"
         r_topics = [str(t).upper() for t in (r.get("topics") or []) if t]
         for tp in r_topics:
             topic_counts[tp] = topic_counts.get(tp, 0) + 1
@@ -867,9 +1138,9 @@ def fetch_github_stats(owner: str, token: str | None = None) -> dict[str, Any]:
         sz_kb = max(1, int(r.get("size") or 1))
         if lang:
             lang_weights[lang] = lang_weights.get(lang, 0) + sz_kb * 1024
-        if rname.lower() != owner.lower():
+        if not (is_self_owner and rname.lower() == owner_lc):
             top_repos.append({
-                "name": rname,
+                "name": disp_name,
                 "stars": int(r.get("stargazers_count") or 0),
                 "forks": int(r.get("forks_count") or 0),
                 "pushed_at": str(r.get("pushed_at") or ""),
@@ -952,20 +1223,18 @@ def derive_ribbons(cfg: ProfileConfig, stats: dict[str, Any], ge: GlyphEngine) -
         r1, r2 = cfg.ribbons
         if ge.can_render_all(r1) and ge.can_render_all(r2):
             return r1, r2
+    langs = [str(k).upper() for k, _ in (stats.get("languages") or []) if k]
     bio = " ".join(str(stats.get("bio") or "").split())
     if bio and ge.can_render_all(bio):
         chunks = [c.strip().upper() for c in re.split(r"(?:\/\/|\||;|·|—|\n)", bio) if c.strip()]
         if len(chunks) >= 2:
             return chunks[0], chunks[1]
         if len(chunks) == 1 and len(chunks[0]) <= 38:
-            topics = [str(t).upper() for t in (stats.get("topics") or [])[:2]]
-            line2 = "  //  ".join(topics) if topics else "OPEN SOURCE  //  SYSTEMS"
+            line2 = "  //  ".join(langs[:2]) if langs else "OPEN SOURCE  //  SYSTEMS"
             return chunks[0], line2
 
-    topics = [str(t).upper() for t in (stats.get("topics") or []) if t]
-    langs = [str(k).upper() for k, _ in (stats.get("languages") or []) if k]
-    line1 = "  //  ".join(topics[:2]) if len(topics) >= 2 else ("  //  ".join(langs[:2]) or "OPEN SOURCE  //  ENGINEERING")
-    line2 = "  //  ".join(topics[2:4]) if len(topics) >= 4 else ("  //  ".join(langs[2:4]) or "SOFTWARE ARCHITECTURE  //  RESEARCH")
+    line1 = "  //  ".join(langs[:2]) if len(langs) >= 2 else (f"{langs[0]}  //  ENGINEERING" if langs else "OPEN SOURCE  //  ENGINEERING")
+    line2 = "  //  ".join(langs[2:4]) if len(langs) >= 4 else "OPEN SOURCE  //  SOFTWARE ARCHITECTURE"
     return line1, line2
 
 
@@ -1154,13 +1423,10 @@ def build_plate2_fg(ge: GlyphEngine, owner: str, theme: ThemeSpec, stats: dict[s
 
         desc = " ".join(str(r.get("description") or "").split())
         if not desc or not ge.can_render_all(desc):
-            r_tps = [str(t).upper() for t in (r.get("topics") or []) if t]
-            if r_tps:
-                desc = "Topics: " + " · ".join(r_tps[:3])
-            elif str(r.get("name") or "—") == "—":
+            if str(r.get("name") or "—") == "—":
                 desc = "—"
             else:
-                desc = "Open-source research & engineering repository"
+                desc = "Public source repository"
         has_cjk = any(ord(ch) >= 0x2E80 for ch in desc)
         g_desc, _ = ge.text_g(
             desc,
@@ -1190,21 +1456,22 @@ def build_plate2_fg(ge: GlyphEngine, owner: str, theme: ThemeSpec, stats: dict[s
             f'<rect x="{bar_x0:.1f}" y="{y0 + 46.5:.1f}" width="{fill_w:.1f}" height="4.4" fill="{theme.accent if is_top else theme.ink_primary}"/>'
         )
 
-    topics = [str(t).upper() for t in (stats.get("topics") or []) if t]
-    if topics:
-        topic_line = "TOPICS // " + " · ".join(topics[:4])
-    else:
-        langs_seen: list[str] = []
-        for r in raw_repos:
-            lu = str(r.get("language") or "").upper()
-            if lu and lu not in ("—", "CODE") and lu not in langs_seen:
-                langs_seen.append(lu)
-        topic_line = "STACK // " + (" · ".join(langs_seen) or "OPEN SOURCE")
+    pushed_months = [
+        str(r.get("pushed_at") or "")[:7].replace("-", ".")
+        for r in raw_repos
+        if str(r.get("name") or "—") != "—" and str(r.get("pushed_at") or "")[:7]
+    ]
+    latest_ym = max(pushed_months) if pushed_months else ""
+    portfolio_line = (
+        f"GITHUB.COM/{owner.upper()}  //  UPDATED {latest_ym}"
+        if latest_ym
+        else f"GITHUB.COM/{owner.upper()}  //  PUBLIC REPOSITORIES"
+    )
 
     foot_x, foot_w = (686.0, 326.0) if mirrored else (28.0, 312.0)
     parts.append(f'<rect x="{foot_x:.1f}" y="388" width="{foot_w:.0f}" height="1.5" fill="{theme.ink_primary}"/>')
     parts.append(
-        ge.text_g(topic_line, foot_x, 407, 10.0, theme.ink_secondary, "mono", tracking_em=0.02, max_w=foot_w, min_condense=0.80)[0]
+        ge.text_g(portfolio_line, foot_x, 407, 10.0, theme.ink_secondary, "mono", tracking_em=0.02, max_w=foot_w, min_condense=0.80)[0]
     )
 
     if not mirrored:
@@ -1596,8 +1863,8 @@ def build_svg(
 
     safe_owner = owner.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 430" width="1040" height="430" role="img" aria-labelledby="cvTitle cvDesc">
-  <title id="cvTitle">{safe_owner} — {theme.title_label}</title>
-  <desc id="cvDesc">Low-Poly Constructivist 3-plate cyclic GitHub profile ({theme.title_label}) with orthogonal daily telemetry and 20-FPS 2K straight-polygon restored 3D transitions.</desc>
+  <title id="cvTitle">{safe_owner} // GitHub Profile</title>
+  <desc id="cvDesc">GitHub profile overview for {safe_owner}: 1-year contribution activity, featured source repositories, language spectrum, and global repository metrics.</desc>
   <style>{anim_css}
   </style>
   <defs>
@@ -1637,6 +1904,617 @@ def build_svg(
     return svg
 
 
+# ==================== Tier-B 3-Act Animated 680x180 Forum Signature (<=700x220, SVG Vector + Follow-Cam Cels) ====================
+
+def _signature_theme_vars(theme: ThemeSpec) -> tuple[str, str]:
+    """Return (light_css_vars, dark_css_vars) for the 680x180 signature card surface & typography."""
+    if theme.card_bg == "#0C0E14":
+        dark_vars = (
+            f"--sc-bg:{theme.card_bg};--sc-alt:{theme.card_alt};--sc-ink1:{theme.ink_primary};"
+            f"--sc-ink2:{theme.ink_secondary};--sc-muted:{theme.ink_muted};--sc-lv1:#323D59;"
+            f"--sc-strip-bg:{theme.card_alt};--sc-strip-fg:{theme.ink_primary};"
+            f"--sc-streak-fg:{theme.ink_secondary};--sc-border:rgba(86,136,232,0.38);"
+        )
+        light_vars = (
+            f"--sc-bg:#F4F6FB;--sc-alt:#DFE5F2;--sc-ink1:#0E1320;--sc-ink2:#2B354D;"
+            f"--sc-muted:#73809C;--sc-lv1:#8B97B3;--sc-strip-bg:#0E1320;--sc-strip-fg:#F4F6FB;"
+            f"--sc-streak-fg:#DFE5F2;--sc-border:rgba(14,19,32,0.34);"
+        )
+        return light_vars, dark_vars
+
+    light_vars = (
+        f"--sc-bg:{theme.card_bg};--sc-alt:{theme.card_alt};--sc-ink1:{theme.ink_primary};"
+        f"--sc-ink2:{theme.ink_secondary};--sc-muted:{theme.ink_muted};--sc-lv1:{theme.ink_muted};"
+        f"--sc-strip-bg:{theme.ink_primary};--sc-strip-fg:{theme.card_bg};"
+        f"--sc-streak-fg:{theme.card_alt};--sc-border:rgba(17,16,36,0.36);"
+    )
+    dark_vars = (
+        f"--sc-bg:#121124;--sc-alt:#211E42;--sc-ink1:#F4F2FF;--sc-ink2:#C6C0EC;"
+        f"--sc-muted:#7C75AE;--sc-lv1:#4A437E;--sc-strip-bg:#24204A;--sc-strip-fg:#F4F2FF;"
+        f"--sc-streak-fg:#C6C0EC;--sc-border:rgba(177,102,255,0.40);"
+    )
+    return light_vars, dark_vars
+
+
+def build_signature_svg(
+    owner: str,
+    variant_id: str,
+    stats: dict[str, Any],
+    sync_date: dt.date,
+    cfg: ProfileConfig,
+    pose_override: int | None = None,
+    signature_theme: str = "auto",
+    cjk_font_path: str | None = None,
+    char_dir_override: Path | None = None,
+) -> str:
+    """Build a 680x180 3-act 2.5D Pop-Out animated Constructivist GitHub signature SVG (auto/light/dark card theme)."""
+    if signature_theme not in ("auto", "light", "dark"):
+        raise ValueError(f"signature_theme must be 'auto', 'light', or 'dark', got {signature_theme!r}")
+    theme = THEMES[variant_id]
+    cdir = char_dir_override or (CHARS_DIR / variant_id)
+    hdir = cdir / "holds"
+    sig_dir = cdir / "sig_cels"
+    if not (hdir / "p1.webp").is_file():
+        raise FileNotFoundError(f"Missing pre-baked character hold assets in {hdir}")
+
+    ge = GlyphEngine(ATLAS_PATH, cjk_font_path=cjk_font_path)
+    candidate_texts = [owner, str(stats.get("bio") or "")]
+    if cfg.ribbons:
+        candidate_texts.extend(cfg.ribbons)
+    for r in stats.get("top_repos") or []:
+        candidate_texts.append(str(r.get("description") or ""))
+    ge.ensure_unicode_glyphs(candidate_texts)
+
+    light_vars, dark_vars = _signature_theme_vars(theme)
+    if signature_theme == "light":
+        theme_css = f"    svg {{ {light_vars} }}"
+    elif signature_theme == "dark":
+        theme_css = f"    svg {{ {dark_vars} }}"
+    else:
+        theme_css = (
+            f"    svg {{ {light_vars} }}\n"
+            f"    @media (prefers-color-scheme: dark) {{ svg {{ {dark_vars} }} }}"
+        )
+
+    c_bg = "var(--sc-bg)"
+    c_alt = "var(--sc-alt)"
+    c_ink1 = "var(--sc-ink1)"
+    c_ink2 = "var(--sc-ink2)"
+    c_muted = "var(--sc-muted)"
+    c_lv1 = "var(--sc-lv1)"
+    c_strip_bg = "var(--sc-strip-bg)"
+    c_strip_fg = "var(--sc-strip-fg)"
+    c_streak_fg = "var(--sc-streak-fg)"
+    c_border = "var(--sc-border)"
+
+    # 2.5D Pop-Out Card Geometry:
+    # Outer SVG viewport is 680x180 (transparent sky y=0..18 & right margin x=672..680);
+    # Card frame occupies x=1.5..672.0, y=18.0..178.5 (670.5 x 160.5); left telemetry spans full standard width
+    # x=18..422 (ribbons ..442), letting the top-layer character naturally overlap across the frame & edge!
+
+    # 1. Persistent Top Header: Wordmark & 2 Domain Ribbons (y = 23.5..54.2 — top & bottom aligned!)
+    rib1, rib2 = derive_ribbons(cfg, stats, ge)
+    if cfg.wordmark_svg_content:
+        wm_raw = cfg.wordmark_svg_content
+        for tok, val in {
+            "{{PRIMARY}}": c_ink1,
+            "{{SECONDARY}}": c_ink2,
+            "{{ACCENT}}": theme.accent,
+            "{{ACCENT_ALT}}": theme.accent_alt,
+            "{{CARD_BG}}": c_bg,
+            "{{MUTED}}": c_muted,
+        }.items():
+            wm_raw = wm_raw.replace(tok, val)
+        # DsssΛc peak (-94) * 0.325 = -30.55 -> 54.0 - 30.55 = 23.45 (flush with Ribbon 1 top y=23.5 & 5.45px clear of y=18 roof!)
+        wm_block = f'<g transform="translate(18.0 54.0) scale(0.325)">{wm_raw}</g>'
+        rib_x0 = 156.0
+    else:
+        sz_wm = 34.0 if len(owner) <= 10 else (27.0 if len(owner) <= 16 else 22.0)
+        g_wm, w_wm = ge.text_g(owner, 18.0, 53.0, sz_wm, c_ink1, "archivo", tracking_em=-0.02, max_w=136.0)
+        bar_h = max(24.0, sz_wm * 0.74)
+        wm_block = g_wm + f'<rect x="{18.0 + w_wm + 4.0:.1f}" y="{53.5 - bar_h:.1f}" width="4.8" height="{bar_h:.1f}" fill="{theme.accent}"/>'
+        rib_x0 = max(154.0, min(176.0, 18.0 + w_wm + 18.0))
+
+    rib_x1 = 442.0
+    rib_w = rib_x1 - rib_x0
+    g_r1, _ = ge.text_g(rib1, rib_x0 + 8.0, 34.8, 11.2, c_strip_fg, "bebas", tracking_em=0.06, max_w=rib_w - 14.0)
+    g_r2, _ = ge.text_g(rib2, rib_x0 + 9.5, 51.0, 10.8, c_ink1, "bebas", tracking_em=0.06, max_w=rib_w - 18.0)
+    top_row = f"""
+      {wm_block}
+      <polygon points="{rib_x0:.1f},23.5 {rib_x1:.1f},23.5 {rib_x1 - 4.5:.1f},38.0 {rib_x0 - 4.5:.1f},38.0" fill="{c_strip_bg}"/>
+      <polygon points="{rib_x0 - 3.5:.1f},40.0 {rib_x1 - 6.5:.1f},40.0 {rib_x1 - 11.0:.1f},54.2 {rib_x0 - 8.0:.1f},54.2" fill="{c_alt}"/>
+      <polygon points="{rib_x0 - 3.5:.1f},40.0 {rib_x0 + 1.0:.1f},40.0 {rib_x0 - 3.5:.1f},54.2 {rib_x0 - 8.0:.1f},54.2" fill="{theme.accent}"/>
+      {g_r1}
+      {g_r2}"""
+
+    # 2. Persistent Bottom Footer: Full Standard Width x = 18..422 (y = 153..170)
+    footer_bar = "\n      ".join([
+        f'<rect x="18.0" y="153.0" width="404.0" height="1.2" fill="{c_ink1}"/>',
+        ge.text_g(f"GITHUB.COM/{owner.upper()}", 18.0, 167.5, 9.0, c_ink2, "mono", tracking_em=0.03, max_w=220.0)[0],
+        ge.text_g(sync_date.strftime("DAILY SYNC · UTC %Y.%m.%d"), 422.0, 167.5, 8.6, c_muted, "mono", tracking_em=0.025, align="right")[0],
+    ])
+
+    # 3A. Drawer 1 (Act I): Full-Width 53x7 Contribution Heat-Wall & Cadence Strip (x = 18..422, y = 60..141)
+    grid, matrix_label, c1_s, c2_s, c3_s = build_1y_cadence(stats, sync_date)
+    mx0, my0 = 18.0, 73.6
+    cw, ch, gx, gy = 6.1, 4.7, 1.55, 1.2
+    total_mw = len(grid) * cw + (len(grid) - 1) * gx
+    matrix_h = 7 * ch + 6 * gy
+
+    d1_parts = [
+        ge.text_g(matrix_label, mx0, 67.2, 9.4, c_ink1, "mono", tracking_em=0.035)[0],
+        ge.text_g("1Y CADENCE", mx0 + total_mw, 67.2, 8.8, c_muted, "mono", tracking_em=0.03, align="right")[0],
+        f'<rect x="{mx0 - 3.0:.1f}" y="{my0 - 3.0:.1f}" width="{total_mw + 6.0:.1f}" height="{matrix_h + 6.0:.1f}" '
+        f'fill="{c_bg}" stroke="{c_ink1}" stroke-width="1.2"/>',
+    ]
+    lvl_fills = {0: c_muted, 1: c_lv1, 2: theme.accent_alt, 3: c_ink1, 4: theme.accent}
+    lvl_cmds: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: [], 4: []}
+    for c_idx, col in enumerate(grid):
+        cx = mx0 + c_idx * (cw + gx)
+        for r_idx, lv in enumerate(col):
+            cy = my0 + r_idx * (ch + gy)
+            if lv < 0:
+                continue
+            if lv == 0:
+                lvl_cmds[0].append(f"M{cx + 2.0:.1f} {cy + 1.4:.1f}h2v2h-2z")
+            else:
+                lvl_cmds[lv].append(f"M{cx:.1f} {cy:.1f}h{cw:.1f}v{ch:.1f}h-{cw:.1f}z")
+    for lv, cmds in lvl_cmds.items():
+        if cmds:
+            d1_parts.append(f'<path fill="{lvl_fills[lv]}" d="{"".join(cmds)}"/>')
+
+    bar_y = 121.0
+    amy_w = 92.0
+    amy_x = mx0 + total_mw + 3.0 - amy_w
+    d1_parts.extend([
+        f'<rect x="{mx0 - 3.0:.1f}" y="{bar_y:.1f}" width="{total_mw + 6.0:.1f}" height="18.2" fill="{c_strip_bg}"/>',
+        ge.text_g(c1_s, mx0 + 3.5, bar_y + 12.6, 9.0, c_strip_fg, "mono", tracking_em=0.02, max_w=124.0)[0],
+        ge.text_g(c2_s, mx0 + 138.0, bar_y + 12.6, 9.0, c_streak_fg, "mono", tracking_em=0.02, max_w=132.0)[0],
+        f'<rect x="{amy_x:.1f}" y="{bar_y:.1f}" width="{amy_w:.1f}" height="18.2" fill="{theme.accent}"/>',
+        ge.centered_box_text(c3_s, amy_x + amy_w / 2.0, bar_y + 9.1, 9.2, "#F7F8FC", "mono", tracking_em=0.02),
+    ])
+    drawer1_fg = "\n      ".join(d1_parts)
+
+    # 3B. Drawer 2 (Act II): Full-Width Top 2 Featured Source Repositories (x = 18..422, y = 60..147)
+    raw_repos = [
+        r for r in (stats.get("top_repos") or [])
+        if str(r.get("name") or "").lower() != owner.lower()
+    ][:2]
+    while len(raw_repos) < 2:
+        raw_repos.append({"name": "—", "stars": 0, "forks": 0, "pushed_at": "", "language": "—", "description": ""})
+    max_stars = max(1, max(int(r.get("stars") or 0) for r in raw_repos))
+
+    d2_parts = [
+        ge.text_g("FEATURED REPOSITORIES", 18.0, 66.8, 9.2, c_ink2, "mono", tracking_em=0.045)[0],
+        ge.text_g("IMPACT", 422.0, 66.8, 9.2, theme.accent, "mono", tracking_em=0.045, align="right")[0],
+        f'<rect x="18" y="70.5" width="354" height="1.4" fill="{c_ink1}"/>',
+        f'<rect x="372" y="70.5" width="50" height="1.4" fill="{theme.accent}"/>',
+    ]
+    for idx, r in enumerate(raw_repos):
+        y0 = 76.2 + idx * 36.0
+        is_top = idx == 0
+        tx, rx = 26.8, 422.0
+        d2_parts.append(f'<rect x="18.0" y="{y0:.1f}" width="3.6" height="31.0" fill="{theme.accent if is_top else c_ink1}"/>')
+
+        st_val = int(r.get("stars") or 0)
+        fk_val = int(r.get("forks") or 0)
+        g_st, w_st = ge.text_g(
+            fmt_compact(st_val), rx, y0 + 11.8, 15.2 if is_top else 14.2, theme.accent if is_top else c_ink1, "bebas", align="right"
+        )
+        d2_parts.append(g_st)
+        st_cx = rx - w_st - 6.6
+        d2_parts.append(star_poly(st_cx, y0 + 7.0, 4.1, 1.6, theme.accent if is_top else c_muted))
+        m_left = st_cx - 5.4
+
+        if fk_val > 0:
+            fk_r = m_left - 7.2
+            g_fk, w_fk = ge.text_g(fmt_compact(fk_val), fk_r, y0 + 11.6, 13.4, c_ink2, "bebas", align="right")
+            d2_parts.append(g_fk)
+            fk_cx = fk_r - w_fk - 5.6
+            d2_parts.append(f'<g transform="translate({fk_cx:.1f} {y0 + 7.0:.1f}) scale(0.76) translate({-fk_cx:.1f} {-(y0 + 7.0):.1f})">{fork_icon(fk_cx, y0 + 7.0, c_muted)}</g>')
+            m_left = fk_cx - 5.4
+
+        lang = str(r.get("language") or "CODE").upper()
+        pushed = (str(r.get("pushed_at") or ""))[:7].replace("-", ".") or "—"
+        meta_tag = f"{lang} · {pushed}"
+        g_mt, w_mt = ge.text_g(meta_tag, m_left - 8.5, y0 + 10.8, 8.0, c_muted, "mono", tracking_em=0.015, align="right", max_w=110.0)
+        d2_parts.append(g_mt)
+        title_max_w = max(92.0, (m_left - 8.5 - w_mt - 9.5) - tx)
+
+        raw_name = str(r.get("name") or "—").upper()
+        d2_parts.append(
+            ge.text_g(
+                raw_name, tx, y0 + 12.2, 15.8 if is_top else 14.8, c_ink1, "bebas",
+                tracking_em=0.025, max_w=title_max_w, min_condense=0.72,
+            )[0]
+        )
+
+        desc = " ".join(str(r.get("description") or "").split())
+        if not desc or not ge.can_render_all(desc):
+            desc = "—" if str(r.get("name") or "—") == "—" else "Public source repository"
+        has_cjk = any(ord(ch) >= 0x2E80 for ch in desc)
+        d2_parts.append(
+            ge.text_g(
+                desc, tx, y0 + 23.0, 9.0 if has_cjk else 8.3, c_ink2, "mono",
+                tracking_em=0.015 if has_cjk else 0.01, max_w=rx - tx, min_condense=0.84,
+            )[0]
+        )
+
+        bar_w = rx - tx
+        ratio = (math.log1p(st_val) / math.log1p(max_stars)) if st_val > 0 else 0.08
+        fill_w = max(8.0, round(bar_w * ratio, 1))
+        d2_parts.append(f'<rect x="{tx:.1f}" y="{y0 + 27.8:.1f}" width="{bar_w:.1f}" height="3.0" fill="{c_alt}"/>')
+        d2_parts.append(
+            f'<rect x="{tx:.1f}" y="{y0 + 27.8:.1f}" width="{fill_w:.1f}" height="3.0" fill="{theme.accent if is_top else c_ink1}"/>'
+        )
+    drawer2_fg = "\n      ".join(d2_parts)
+
+    # 3C. Drawer 3 (Act III): Full-Width Language Spectrum (x=18..218) + 2x2 Global Metrics (x=238..422)
+    raw_langs = list(stats.get("languages") or [])[:4]
+    total_w_bytes = sum(int(v) for _, v in raw_langs) or 1
+    norm_langs = [(str(k).upper(), (int(v) * 100.0) / total_w_bytes) for k, v in raw_langs]
+    while len(norm_langs) < 4:
+        norm_langs.append(("—", 0.0))
+    max_pct = max(1.0, max(p for _, p in norm_langs))
+
+    lx0, bay_w = 18.0, 200.0
+    seg_cols = [theme.accent, c_ink1, theme.accent_alt, c_muted]
+    d3_parts = [
+        ge.text_g("LANGUAGE SPECTRUM", lx0, 66.8, 9.0, c_ink1, "mono", tracking_em=0.035, max_w=bay_w)[0],
+    ]
+    cur_x = lx0
+    for i, (_, pct) in enumerate(norm_langs):
+        sw = round(bay_w * (pct / 100.0), 1) if i < len(norm_langs) - 1 else round(lx0 + bay_w - cur_x, 1)
+        if sw > 1.2:
+            gap = 1.4 if i < len(norm_langs) - 1 else 0.0
+            d3_parts.append(f'<rect x="{cur_x:.1f}" y="70.8" width="{max(1.0, sw - gap):.1f}" height="5.6" fill="{seg_cols[i]}"/>')
+        cur_x += sw
+
+    for idx, (lname, pct) in enumerate(norm_langs):
+        ry = 90.2 + idx * 17.2
+        pct_s = f"{pct:.1f}%" if pct < 10.0 else f"{round(pct):.0f}%"
+        g_p, _ = ge.text_g(pct_s, lx0 + bay_w, ry, 12.2, theme.accent if idx == 0 else c_ink1, "bebas", align="right")
+        swatch = f'<rect x="{lx0:.1f}" y="{ry - 8.4:.1f}" width="5.6" height="5.6" fill="{seg_cols[idx]}"/>'
+        g_n, _ = ge.text_g(lname, lx0 + 9.2, ry, 12.0, c_ink1, "bebas", tracking_em=0.03, max_w=80.0)
+        b_track_x, b_track_w = lx0 + 94.0, 68.0
+        b_fill = round(b_track_w * (pct / max_pct), 1) if pct > 0 else 0.0
+        d3_parts.append(swatch + g_n + g_p)
+        d3_parts.append(f'<rect x="{b_track_x:.1f}" y="{ry - 6.5:.1f}" width="{b_track_w:.1f}" height="4.0" fill="{c_alt}"/>')
+        if b_fill > 0:
+            d3_parts.append(
+                f'<rect x="{b_track_x:.1f}" y="{ry - 6.5:.1f}" width="{b_fill:.1f}" height="4.0" fill="{theme.accent if idx == 0 else c_ink1}"/>'
+            )
+
+    d3_parts.append(f'<rect x="228.0" y="60.0" width="1.2" height="84.5" fill="{c_alt}"/>')
+
+    gx0, gx1 = 238.0, 422.0
+    d3_parts.extend([
+        ge.text_g("GLOBAL METRICS", gx0, 66.8, 9.0, c_ink1, "mono", tracking_em=0.035)[0],
+        build_slash_ticks(404.5, 59.8, 3, 4.6, 6.8, 2.2, theme.accent, 1.7),
+        f'<rect x="{gx0:.1f}" y="70.8" width="136.0" height="5.6" fill="{c_ink1}"/>',
+        f'<rect x="{gx0 + 138.0:.1f}" y="70.8" width="{gx1 - (gx0 + 138.0):.1f}" height="5.6" fill="{theme.accent}"/>',
+    ])
+    sig_metrics = [
+        ("TOTAL STARS", fmt_num(int(stats.get("stars") or 0)), theme.accent),
+        ("SOURCE REPOS", fmt_num(int(stats.get("own_repos") or stats.get("repos") or 0)), c_ink1),
+        ("TOTAL FORKS", fmt_num(int(stats.get("total_forks") or 0)), c_ink1),
+        ("FOLLOWERS", fmt_num(int(stats.get("followers") or 0)), c_ink1),
+    ]
+    col_w = 87.5
+    for idx, (mlbl, mval, mcol) in enumerate(sig_metrics):
+        cx_m = gx0 if (idx % 2 == 0) else (gx0 + col_w + 9.0)
+        cy_m = 82.0 if (idx < 2) else 115.0
+        d3_parts.append(f'<rect x="{cx_m:.1f}" y="{cy_m:.1f}" width="{col_w:.1f}" height="1.5" fill="{theme.accent if idx == 0 else c_ink1}"/>')
+        d3_parts.append(ge.text_g(mlbl, cx_m, cy_m + 9.8, 7.6, c_ink2, "mono", tracking_em=0.025, max_w=col_w)[0])
+        d3_parts.append(ge.text_g(mval, cx_m + col_w, cy_m + 28.4, 22.0, mcol, "bebas", tracking_em=0.01, align="right", max_w=col_w)[0])
+    drawer3_fg = "\n      ".join(d3_parts)
+
+    # 4. Right Constructivist Stage Backdrops (clipped flush inside card stage polygon 476,18 .. 672.5,178.5)
+    bg_s1 = f"""
+        <polygon points="476,18 672.5,18 672.5,178.5 444,178.5" fill="{theme.stage_dark}"/>
+        <polygon points="444,178.5 476,18 584,104" fill="{theme.stage_mid}"/>
+        <polygon points="584,104 672.5,18 672.5,126" fill="{theme.stage_mid}"/>
+        <g class="sig-halo1">
+          {star4_poly(576, 98, 80, 23, theme.accent)}
+          <g transform="translate(576 98) rotate(45) translate(-576 -98)">{star4_poly(576, 98, 60, 17, theme.accent_alt)}</g>
+          {star4_poly(650, 38, 11, 3.2, theme.stage_light)}
+        </g>"""
+    bg_s2 = f"""
+        <polygon points="476,18 672.5,18 672.5,178.5 444,178.5" fill="{theme.stage_dark}"/>
+        <polygon points="476,18 604,18 662,178.5 444,178.5" fill="{theme.stage_mid}"/>
+        <g class="sig-beam2">
+          <polygon points="492,178.5 618,18 639,18 513,178.5" fill="{theme.accent}"/>
+          <polygon points="518,178.5 644,18 653,18 527,178.5" fill="{theme.accent_alt}"/>
+          {star4_poly(498, 44, 11, 3.2, theme.stage_light)}
+        </g>"""
+    bg_s3 = f"""
+        <polygon points="476,18 672.5,18 672.5,178.5 444,178.5" fill="{theme.stage_dark}"/>
+        <g class="sig-mandorla3">
+          <polygon points="462,18 483,18 662,178.5 641,178.5" fill="{theme.accent}" opacity="0.88"/>
+          <polygon points="641,18 662,18 483,178.5 462,178.5" fill="{theme.accent_alt}" opacity="0.82"/>
+          {star4_poly(568, 94, 68, 19, theme.stage_mid)}
+          {star4_poly(494, 42, 10.5, 3.0, theme.stage_light)}
+          {star4_poly(652, 146, 9.5, 2.8, theme.stage_light)}
+        </g>"""
+
+    # Load pre-baked Follow-Cam signature assets (`sig_cels/meta.json`) when available
+    sig_meta_p = sig_dir / "meta.json"
+    has_sig_cels = sig_meta_p.is_file() and (sig_dir / "s1.webp").is_file()
+    sig_meta: dict[str, list[float]] = json.loads(sig_meta_p.read_text(encoding="utf-8")) if has_sig_cels else {}
+    sv1_files = sorted(sig_dir.glob("sv1_*.webp")) if has_sig_cels else []
+    n_sig_trans = len(sv1_files)
+
+    safe_owner = owner.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    # Optional Single-Act Static Override (`--signature-pose 1|2|3`, or fallback if sig_cels not baked)
+    if pose_override in (1, 2, 3) or n_sig_trans == 0:
+        act_idx = pose_override if pose_override in (1, 2, 3) else ((sync_date.toordinal() % 3) + 1)
+        active_drawer = {1: drawer1_fg, 2: drawer2_fg, 3: drawer3_fg}[act_idx]
+        active_bg = {1: bg_s1, 2: bg_s2, 3: bg_s3}[act_idx]
+        if has_sig_cels:
+            hk = {1: "s1", 2: "s2_body", 3: "s3"}[act_idx]
+            bx, by, bw, bh = sig_meta[hk]
+            b64_h = base64.b64encode((sig_dir / f"{hk}.webp").read_bytes()).decode("ascii")
+            char_defs = f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_h}"/>'
+            char_use = f'<use href="#sig_{hk}"/>'
+            if act_idx == 2 and "s2_crystal" in sig_meta:
+                cx, cy, cw_c, ch_c = sig_meta["s2_crystal"]
+                b64_cr = base64.b64encode((sig_dir / "s2_crystal.webp").read_bytes()).decode("ascii")
+                char_defs += f'\n    <image id="sig_s2_crystal" x="{cx}" y="{cy}" width="{cw_c}" height="{ch_c}" href="data:image/webp;base64,{b64_cr}"/>'
+                char_use += '<use href="#sig_s2_crystal"/>'
+        else:
+            fname = {1: "p1.webp", 2: "p2_body.webp", 3: "p3.webp"}[act_idx]
+            b64_h = base64.b64encode((hdir / fname).read_bytes()).decode("ascii")
+            char_defs = f'<image id="sigCel" width="1536" height="1024" href="data:image/webp;base64,{b64_h}"/>'
+            tr = {1: "translate(394.0 -11.5) scale(0.280)", 2: "translate(360.0 -18.5) scale(0.246)", 3: "translate(368.0 -11.5) scale(0.280)"}[act_idx]
+            char_use = f'<g transform="{tr}"><use href="#sigCel"/></g>'
+
+        static_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 180" width="680" height="180" role="img" aria-labelledby="sigTitle sigDesc">
+  <title id="sigTitle">{safe_owner} // GitHub Signature</title>
+  <desc id="sigDesc">Constructivist GitHub signature card for {safe_owner} (680x180): 1-year contributions, featured repositories, language spectrum, and global metrics.</desc>
+  <style>
+{theme_css}
+  </style>
+  <defs>
+    <clipPath id="sigCardClip"><rect x="1.5" y="18.0" width="670.5" height="160.5" rx="3"/></clipPath>
+    <clipPath id="sigStageClip"><polygon points="476,18 672.5,18 672.5,178.5 444,178.5"/></clipPath>
+    <clipPath id="sigPopClip"><rect x="0" y="0" width="680" height="178.0"/></clipPath>
+    {char_defs}
+  </defs>
+  <g clip-path="url(#sigCardClip)">
+    <rect x="1.5" y="18.0" width="670.5" height="160.5" fill="{c_bg}"/>
+    <polygon points="1.5,18 214,18 132,76 1.5,60" fill="{c_alt}" opacity="0.65"/>
+    <polygon points="1.5,138 456,116 444,178.5 1.5,178.5" fill="{c_alt}" opacity="0.55"/>
+    <g clip-path="url(#sigStageClip)">
+      {active_bg}
+    </g>
+    {top_row}
+    {active_drawer}
+    {footer_bar}
+    <rect x="1.5" y="18.0" width="670.5" height="160.5" rx="3" fill="none" stroke="{c_border}" stroke-width="2.4"/>
+    <polygon points="474,18 478.2,18 446.2,178.5 442,178.5" fill="{theme.accent}"/>
+  </g>
+  <g clip-path="url(#sigPopClip)" style="filter: drop-shadow(-2.2px 2.2px 0px rgba(17, 16, 36, 0.22));">
+    {char_use}
+  </g>
+</svg>
+"""
+        ET.fromstring(static_svg)
+        return static_svg
+
+    # Tier-B Full 3-Act Animated 680x180 Signature (13.50s cycle: 3.75s hold + 10 x 75ms 2-koma Follow-Cam transition per act)
+    act_ticks = 270
+    dt_cel = 4.5
+    total_ticks = 3 * act_ticks  # 810 ticks @ 60Hz = 13,500 ms
+    cycle_ms = round(total_ticks * 1000.0 / 60.0)
+    trans_ticks = round(n_sig_trans * dt_cel)  # 45 ticks = 750 ms
+    t1_base = act_ticks - trans_ticks          # 225
+    t2_base = 2 * act_ticks - trans_ticks      # 495
+    t3_base = 3 * act_ticks - trans_ticks      # 765
+    t1_end = t1_base + trans_ticks             # 270
+    t2_end = t2_base + trans_ticks             # 540
+    t3_end = t3_base + trans_ticks             # 810
+
+    defs_imgs: list[str] = []
+    for hk in ("s1", "s2_body", "s2_crystal", "s3"):
+        bx, by, bw, bh = sig_meta[hk]
+        b64_h = base64.b64encode((sig_dir / f"{hk}.webp").read_bytes()).decode("ascii")
+        defs_imgs.append(
+            f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_h}"/>'
+        )
+
+    sv_keys: list[str] = []
+    for v_idx in (1, 2, 3):
+        for c_idx in range(n_sig_trans):
+            sk = f"sv{v_idx}_{c_idx:02d}"
+            sv_keys.append(sk)
+            bx, by, bw, bh = sig_meta[sk]
+            b64_c = base64.b64encode((sig_dir / f"{sk}.webp").read_bytes()).decode("ascii")
+            defs_imgs.append(
+                f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_c}"/>'
+            )
+
+    vis_kf_blocks = [
+        f"    @keyframes svis_s1 {{ {build_vis_step([(0.0, float(t1_base)), (float(t3_end), float(total_ticks))], total=total_ticks)} }}",
+        f"    @keyframes svis_s2 {{ {build_vis_step([(float(t1_end), float(t2_base))], total=total_ticks)} }}",
+        f"    @keyframes svis_s3 {{ {build_vis_step([(float(t2_end), float(t3_base))], total=total_ticks)} }}",
+    ]
+    vis_cls_blocks = [
+        f"    .svis-s1 {{ animation: svis_s1 {cycle_ms}ms steps(1, end) 0ms infinite; }}",
+        f"    .svis-s2 {{ animation: svis_s2 {cycle_ms}ms steps(1, end) 0ms infinite; }}",
+        f"    .svis-s3 {{ animation: svis_s3 {cycle_ms}ms steps(1, end) 0ms infinite; }}",
+    ]
+    for v_idx, t_base in ((1, float(t1_base)), (2, float(t2_base)), (3, float(t3_base))):
+        for c_idx in range(n_sig_trans):
+            sk = f"sv{v_idx}_{c_idx:02d}"
+            f0 = t_base + c_idx * dt_cel
+            vis_kf_blocks.append(f"    @keyframes svis_{sk} {{ {build_vis_step([(f0, f0 + dt_cel)], total=total_ticks)} }}")
+            vis_cls_blocks.append(f"    .svis-{sk} {{ animation: svis_{sk} {cycle_ms}ms steps(1, end) 0ms infinite; }}")
+
+    wipe_span = max(18, round(trans_ticks * 0.68))
+    # Snappy cross-slide in left telemetry bay (never leaves a blank white hole during the 750ms stage transition!)
+    d1_exit = t1_base + 10
+    d2_in = t1_base + 16
+    d2_exit = t2_base + 10
+    d3_in = t2_base + 16
+    d3_exit = t3_base + 10
+    d1_reopen = t3_base + 16
+    hide_all_svs = ", ".join(f".svis-{sk}" for sk in sv_keys)
+
+    sig_css = f"""
+{theme_css}
+{chr(10).join(vis_kf_blocks)}
+
+    @keyframes sigWipe2   {{ {build_wipe_keyframes(t1_base + 4, t1_base + 4 + wipe_span, total=total_ticks)} }}
+    @keyframes sigWipe3   {{ {build_wipe_keyframes(t2_base + 4, t2_base + 4 + wipe_span, total=total_ticks)} }}
+    @keyframes sigWipe1   {{ {build_wipe_keyframes(t3_base + 4, t3_base + 4 + wipe_span, total=total_ticks)} }}
+
+    @keyframes sigHalo1     {{ {build_bg_parallax_kf(None, -22.0, start_at_rest=True, reopen_f=t3_base + 8, total=total_ticks)} }}
+    @keyframes sigBeam2     {{ {build_bg_parallax_kf(t1_base + 8, 22.0, total=total_ticks)} }}
+    @keyframes sigMandorla3 {{ {build_bg_parallax_kf(t2_base + 8, 24.0, total=total_ticks)} }}
+    @keyframes sigCrystal2  {{ {build_p2_crystal_kf(total=total_ticks, mirrored=True, enter_f=float(t1_end), exit_f=float(t2_base))} }}
+
+    @keyframes sigD1 {{ {build_panel_slide_kf(None, d1_exit, -16.0, start_visible=True, reopen_f=d1_reopen, total=total_ticks)} }}
+    @keyframes sigD2 {{ {build_panel_slide_kf(d2_in, d2_exit, -16.0, total=total_ticks)} }}
+    @keyframes sigD3 {{ {build_panel_slide_kf(d3_in, d3_exit, -16.0, total=total_ticks)} }}
+
+{chr(10).join(vis_cls_blocks)}
+
+    .sig-crystal2  {{ animation: sigCrystal2  {cycle_ms}ms linear 0ms infinite; }}
+    .sig-halo1     {{ animation: sigHalo1     {cycle_ms}ms linear 0ms infinite; }}
+    .sig-beam2     {{ animation: sigBeam2     {cycle_ms}ms linear 0ms infinite; }}
+    .sig-mandorla3 {{ animation: sigMandorla3 {cycle_ms}ms linear 0ms infinite; }}
+
+    .sig-bg2    {{ transform-box: fill-box; animation: sigWipe2 {cycle_ms}ms linear 0ms infinite; }}
+    .sig-bg3    {{ transform-box: fill-box; animation: sigWipe3 {cycle_ms}ms linear 0ms infinite; }}
+    .sig-bg1top {{ transform-box: fill-box; animation: sigWipe1 {cycle_ms}ms linear 0ms infinite; }}
+
+    .sig-d1 {{ animation: sigD1 {cycle_ms}ms linear 0ms infinite; }}
+    .sig-d2 {{ animation: sigD2 {cycle_ms}ms linear 0ms infinite; }}
+    .sig-d3 {{ animation: sigD3 {cycle_ms}ms linear 0ms infinite; }}
+    .sig-char-popout {{ filter: drop-shadow(-2.2px 2.2px 0px rgba(17, 16, 36, 0.22)); }}
+
+    @media (prefers-reduced-motion: reduce) {{
+      .svis-s1, .sig-d1, .sig-halo1 {{ animation: none !important; opacity: 1 !important; transform: none !important; }}
+      .svis-s2, .svis-s3, {hide_all_svs}, .sig-crystal2,
+      .sig-bg2, .sig-bg3, .sig-bg1top, .sig-d2, .sig-d3 {{ display: none !important; }}
+    }}
+"""
+
+    sv_stage = "\n      ".join(f'<g class="svis-{sk}"><use href="#sig_{sk}"/></g>' for sk in sv_keys)
+    defs_joined = "\n    ".join(defs_imgs)
+
+    sig_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 180" width="680" height="180" role="img" aria-labelledby="sigTitle sigDesc">
+  <title id="sigTitle">{safe_owner} // GitHub Signature</title>
+  <desc id="sigDesc">Animated 3-act 2.5D Pop-Out Constructivist GitHub signature for {safe_owner} (680x180): 1-year contributions, featured repositories, language spectrum, and global metrics.</desc>
+  <style>{sig_css}
+  </style>
+  <defs>
+    <clipPath id="sigCardClip"><rect x="1.5" y="18.0" width="670.5" height="160.5" rx="3"/></clipPath>
+    <clipPath id="sigStageClip"><polygon points="476,18 672.5,18 672.5,178.5 444,178.5"/></clipPath>
+    <clipPath id="sigPopClip"><rect x="0" y="0" width="680" height="178.0"/></clipPath>
+    <g id="sigBg1Def">{bg_s1}
+    </g>
+    {defs_joined}
+  </defs>
+  <g clip-path="url(#sigCardClip)">
+    <rect x="1.5" y="18.0" width="670.5" height="160.5" fill="{c_bg}"/>
+    <polygon points="1.5,18 214,18 132,76 1.5,60" fill="{c_alt}" opacity="0.65"/>
+    <polygon points="1.5,138 456,116 444,178.5 1.5,178.5" fill="{c_alt}" opacity="0.55"/>
+
+    <g clip-path="url(#sigStageClip)">
+      <g class="sig-bg1"><use href="#sigBg1Def"/></g>
+      <g class="sig-bg2">{bg_s2}
+      </g>
+      <g class="sig-bg3">{bg_s3}
+      </g>
+      <g class="sig-bg1top"><use href="#sigBg1Def"/></g>
+    </g>
+
+    {top_row}
+    <g class="sig-d1">{drawer1_fg}</g>
+    <g class="sig-d2">{drawer2_fg}</g>
+    <g class="sig-d3">{drawer3_fg}</g>
+    {footer_bar}
+    <rect x="1.5" y="18.0" width="670.5" height="160.5" rx="3" fill="none" stroke="{c_border}" stroke-width="2.4"/>
+    <polygon points="474,18 478.2,18 446.2,178.5 442,178.5" fill="{theme.accent}"/>
+  </g>
+  <g class="sig-char-popout" clip-path="url(#sigPopClip)">
+    <g class="svis-s1"><use href="#sig_s1"/></g>
+    <g class="svis-s2"><use href="#sig_s2_body"/></g>
+    <g class="svis-s3"><use href="#sig_s3"/></g>
+    {sv_stage}
+    <g class="sig-crystal2"><use href="#sig_s2_crystal"/></g>
+  </g>
+</svg>
+"""
+    ET.fromstring(sig_svg)
+    return sig_svg
+
+
+def _find_headless_browser() -> str | None:
+    for cand in (
+        os.environ.get("CHROME_BIN", ""),
+        shutil.which("google-chrome") or "",
+        shutil.which("google-chrome-stable") or "",
+        shutil.which("chromium") or "",
+        shutil.which("chromium-browser") or "",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ):
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
+def write_signature_output(sig_svg: str, out_path: Path) -> None:
+    """Write 680x180 signature card as .svg (animated or static) or rasterized static .png / .webp (<=700x220 px)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ext = out_path.suffix.lower()
+    if ext == ".svg":
+        out_path.write_text(sig_svg, encoding="utf-8")
+        return
+    if ext not in (".png", ".webp"):
+        raise ValueError(f"Unsupported --signature-output extension {ext!r}; expected .svg, .png, or .webp")
+
+    browser = _find_headless_browser()
+    if browser is None:
+        raise RuntimeError(f"Headless Chrome/Chromium is required to rasterize {out_path.name} ({ext})")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        svg_p = td_p / "sig.svg"
+        htm_p = td_p / "sig.html"
+        shot_p = td_p / f"sig{ext}"
+        udir = td_p / "profile"
+        svg_p.write_text(sig_svg, encoding="utf-8")
+        htm_p.write_text(
+            '<!doctype html><meta charset="utf-8">'
+            '<style>html,body{margin:0;padding:0;width:680px;height:180px;overflow:hidden;background:transparent;}'
+            'img{width:680px;height:180px;display:block;}</style>'
+            '<img src="sig.svg"/>',
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                browser,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--hide-scrollbars",
+                "--default-background-color=00000000",
+                "--force-device-scale-factor=1",
+                f"--user-data-dir={udir}",
+                "--window-size=680,180",
+                f"--screenshot={shot_p}",
+                htm_p.as_uri(),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        shutil.copy2(shot_p, out_path)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Render Low-Poly Constructivist 3-Plate GitHub Profile SVG.")
     ap.add_argument("--owner", default=os.environ.get("GITHUB_REPOSITORY_OWNER", ""), help="GitHub username")
@@ -1646,8 +2524,32 @@ def main() -> None:
     ap.add_argument("--stats-json", type=Path, default=None, help="Optional pre-fetched stats JSON path")
     ap.add_argument("--cjk-font", default=None, help="Optional path to CJK TrueType/OpenType font")
     ap.add_argument("--static-plate", type=int, choices=(1, 2, 3), default=None, help="Render single static plate")
-    ap.add_argument("--output", type=Path, required=True, help="Output SVG path")
+    ap.add_argument("--output", type=Path, default=None, help="Output 1040x430 profile SVG path")
+    ap.add_argument(
+        "--signature-output",
+        type=Path,
+        action="append",
+        default=None,
+        help="Optional 680x180 forum signature output path (.svg, .png, or .webp; repeatable)",
+    )
+    ap.add_argument(
+        "--signature-dark-output",
+        type=Path,
+        action="append",
+        default=None,
+        help="Optional 680x180 always-dark forum signature output path (.svg, .png, or .webp; repeatable)",
+    )
+    ap.add_argument(
+        "--signature-theme",
+        choices=("auto", "light", "dark"),
+        default="auto",
+        help="Color theme for --signature-output: 'auto' (prefers-color-scheme), 'light', or 'dark'",
+    )
+    ap.add_argument("--signature-pose", type=int, choices=(1, 2, 3), default=None, help="Optional pose override (1..3) for signature")
     args = ap.parse_args()
+
+    if args.output is None and not args.signature_output and not args.signature_dark_output:
+        raise SystemExit("At least one of --output, --signature-output, or --signature-dark-output must be specified")
 
     owner = args.owner.strip()
     if not OWNER_RE.match(owner):
@@ -1661,20 +2563,51 @@ def main() -> None:
         stats = json.loads(args.stats_json.read_text(encoding="utf-8"))
     else:
         token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or None
-        stats = fetch_github_stats(owner, token=token)
+        stats = fetch_github_stats(owner, token=token, extra_orgs=cfg.orgs)
 
-    svg = build_svg(
-        owner=owner,
-        variant_id=variant_id,
-        stats=stats,
-        sync_date=sync_date,
-        cfg=cfg,
-        static_plate=args.static_plate,
-        cjk_font_path=args.cjk_font,
-    )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(svg, encoding="utf-8")
-    print(f"Rendered {variant_id} for {owner} -> {args.output} ({len(svg.encode('utf-8')):,} bytes)")
+    if args.output is not None:
+        svg = build_svg(
+            owner=owner,
+            variant_id=variant_id,
+            stats=stats,
+            sync_date=sync_date,
+            cfg=cfg,
+            static_plate=args.static_plate,
+            cjk_font_path=args.cjk_font,
+        )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(svg, encoding="utf-8")
+        print(f"Rendered {variant_id} for {owner} -> {args.output} ({len(svg.encode('utf-8')):,} bytes)")
+
+    if args.signature_output:
+        sig_svg = build_signature_svg(
+            owner=owner,
+            variant_id=variant_id,
+            stats=stats,
+            sync_date=sync_date,
+            cfg=cfg,
+            pose_override=args.signature_pose,
+            signature_theme=args.signature_theme,
+            cjk_font_path=args.cjk_font,
+        )
+        for sig_p in args.signature_output:
+            write_signature_output(sig_svg, sig_p)
+            print(f"Rendered 680x180 signature ({variant_id}, theme={args.signature_theme}) -> {sig_p} ({sig_p.stat().st_size:,} bytes)")
+
+    if args.signature_dark_output:
+        sig_dark_svg = build_signature_svg(
+            owner=owner,
+            variant_id=variant_id,
+            stats=stats,
+            sync_date=sync_date,
+            cfg=cfg,
+            pose_override=args.signature_pose,
+            signature_theme="dark",
+            cjk_font_path=args.cjk_font,
+        )
+        for sig_dp in args.signature_dark_output:
+            write_signature_output(sig_dark_svg, sig_dp)
+            print(f"Rendered 680x180 signature ({variant_id}, theme=dark) -> {sig_dp} ({sig_dp.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":

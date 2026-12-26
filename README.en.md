@@ -37,6 +37,8 @@ jobs:
         with:
           output: assets/constructivist_profile.svg
           # config: profile.toml
+          # signature_output: dist/signature.svg,dist/signature.png # Optional: 680x180 3-act pop-out animated signature SVG (auto light/dark) & static snapshot
+          # signature_dark_output: dist/signature-dark.svg          # Optional: always-dark animated signature SVG
 
       - name: Commit updated SVG
         run: |
