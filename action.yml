@@ -1,0 +1,63 @@
+name: "Constructivist AI Profile"
+description: "Generate a Low-Poly Constructivist 3-Plate Cyclic GitHub Profile SVG with daily AI character rotation and live orthogonal telemetry."
+author: "constructivist-ai-profile contributors"
+
+branding:
+  icon: "layers"
+  color: "purple"
+
+inputs:
+  owner:
+    description: "GitHub username to render (defaults to github.repository_owner)."
+    required: false
+    default: ${{ github.repository_owner }}
+  config:
+    description: "Optional path to profile.toml in the caller repository."
+    required: false
+    default: ""
+  character:
+    description: "Character variant override ('01_gemini' or 'daily')."
+    required: false
+    default: ""
+  output:
+    description: "Output SVG path relative to the caller workspace."
+    required: false
+    default: "assets/constructivist_profile.svg"
+  github_token:
+    description: "GitHub token for GraphQL contribution calendar & language byte queries."
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install optional CJK vector font support
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
+        python3 -m pip install --quiet --disable-pip-version-check fonttools
+
+    - name: Render Constructivist 3-Plate Profile SVG
+      shell: bash
+      env:
+        INPUT_OWNER: ${{ inputs.owner }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_CHARACTER: ${{ inputs.character }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        ACTION_ROOT: ${{ github.action_path }}
+      run: |
+        ARGS=(--owner "${INPUT_OWNER}" --output "${INPUT_OUTPUT}")
+        if [[ -n "${INPUT_CONFIG}" ]]; then
+          ARGS+=(--config "${INPUT_CONFIG}")
+        fi
+        if [[ -n "${INPUT_CHARACTER}" ]]; then
+          ARGS+=(--character "${INPUT_CHARACTER}")
+        fi
+        python3 "${ACTION_ROOT}/scripts/render_profile.py" "${ARGS[@]}"

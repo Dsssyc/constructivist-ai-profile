@@ -1,0 +1,14 @@
+# Optional personal customization file (profile.toml).
+# All fields are optional: omit any field to derive it automatically from your GitHub profile.
+
+# Optional custom Plate I vector wordmark SVG fragment (supports {{PRIMARY}}, {{ACCENT}}, {{MUTED}} theme tokens).
+# wordmark_svg = "brand/wordmark.svg"
+
+# Optional two-line Plate I domain ribbons.
+ribbons = [
+  "DISTRIBUTED SYSTEMS  //  GRAPHICS",
+  "OPEN SOURCE  //  ARCHITECTURE",
+]
+
+# Character variant ("01_gemini" or "daily")
+character = "01_gemini"

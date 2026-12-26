@@ -1,0 +1,13 @@
+# Local personal overrides & rendered outputs
+local/
+brand.local/
+profile.local.toml
+dist/
+
+# Tool & runtime caches
+.cache/
+.hilo/
+github-profile/
+__pycache__/
+*.pyc
+.DS_Store
