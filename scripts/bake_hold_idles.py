@@ -56,12 +56,12 @@ CHAR_IDLE_CHOREO: dict[str, dict[str, object]] = {
         "id_unsplit_spec": {
             "hold_ms": 2600,
             "trans_ms": 400,
-            "ret_hold": 0.95,
-            "hold_q": 52,
-            "hold_alpha_q": 68,
-            "ret_cel": 0.89,
-            "cel_q": 54,
-            "cel_alpha_q": 70,
+            "ret_hold": 0.94,
+            "hold_q": 50,
+            "hold_alpha_q": 66,
+            "ret_cel": 0.88,
+            "cel_q": 53,
+            "cel_alpha_q": 68,
             "frames": ["p1_i0", "p1_i1", "p2_i0", "p2_i2", "p3_i0", "p3_i2"],
             "sequences": {
                 "1": [

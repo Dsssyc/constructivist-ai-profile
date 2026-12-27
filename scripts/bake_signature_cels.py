@@ -28,20 +28,20 @@ STAGE_Y0 = 0.0
 STAGE_W = 324.0
 STAGE_H = 178.0
 
-# 626x174 compact-card 2.5D pop-out sub-viewports for Discourse-upload-safe CSS-background strips (`id_strips.json`):
-# Inner card is x=4..502 (width 498), y=36..168 (height 132), divider x=304..274 (tight parallel gap to ribbons!),
-# leaving 36px top sky and 124px right sky (502..626) so 100% of swirling hair, crystal, and curled tail break out uncut!
+# 626x174 full-card playground 2.5D pop-out sub-viewports for Discourse-upload-safe CSS-background strips (`id_strips.json`):
+# Unified wide card is x=18..556 (width 538), y=36..168 (height 132), with 18px left sky, 36px top sky, and 70px right sky
+# so the catgirl roams across Right (Act I) -> Far-Left (Act II) -> Mid-Right (Act III) with uncut 2.5D pop-out on all 3 sides!
 ID_SVG_W = 626.0
 ID_SVG_H = 174.0
 ID_FLOOR_Y = 168.0
 ID_DIV_TOP_X = 304.0
 ID_DIV_BOT_X = 274.0
-ID_HOLD_X0 = 266.0
-ID_HOLD_W = 360.0   # x = 266..626
-ID_CEL_X0 = 284.0
-ID_CEL_W = 342.0    # x = 284..626 (right-aligned so xp_c="100%" and flowing hair tips out to x=626 stay uncut!)
-ID_CRYS_X0 = 502.0
-ID_CRYS_W = 124.0   # x = 502..626 (right-aligned so xp_cr="100%")
+ID_HOLD_X0 = 306.0
+ID_HOLD_W = 320.0   # Per-row x0 roams freely across [0 .. 306] (width 320) via CSS background-position-x!
+ID_CEL_X0 = 306.0
+ID_CEL_W = 320.0    # Per-cel x0 follows natural parabolic trajectory across [0 .. 306] (width 320)!
+ID_CRYS_X0 = 216.0
+ID_CRYS_W = 72.0    # Act II left-perch floating twin crystal window x = 216..288
 
 # Mini-cel counts (SIG_CEL_COUNT spans full transition; ID_CEL_COUNT samples pure interior mid-action poses)
 SIG_CEL_COUNT = 8
@@ -79,9 +79,14 @@ CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
             3: (368.0, -11.5, 0.280),
         },
         "id_holds": {
-            1: (266.0, -4.0, 0.242),  # Ears pop 27px above y=36; swirling hair flows uncut out to x=625.4 (123px past card x=502)!
-            2: (282.0, -9.5, 0.224),  # Reaching hand pops 27px above y=36; crystal hovers in mid-air at x=520..572 past card x=502!
-            3: (276.0, -4.0, 0.242),  # V-sign pops 27px above y=36; curled fluffy tail swings uncut out to x=611.2 (109px past card x=502)!
+            1: (266.0, -4.0, 0.242),   # Far-Right perch (x=312..625): hair breaks 69px past right border x=556; nameplate on Left!
+            2: (-12.0, -9.5, 0.224),   # Far-Left perch (x=4..243): hair breaks 14px past left border x=18, crystal at x=227..278; nameplate dodges Right!
+            3: (254.0, -4.0, 0.238),   # Mid-Right perch (x=288..584): V-sign pops 28px above y=36, tail breaks 28px past x=556; nameplate dodges Left!
+        },
+        "id_hold_x0s": {
+            1: 306.0,  # [306..626] (xp = 100%)
+            2: 0.0,    # [0..320]   (xp = 0%)
+            3: 274.0,  # [274..594] (xp = 89.542%)
         },
         "id_cel_picks": {
             1: (3, 7, 12, 16),   # Star-hunt crouch gaze -> airborne cat pounce -> look-up chase -> upward star catch
@@ -451,6 +456,7 @@ def bake_character_signature_cels(
         cels_2x_cache=cels_2x_cache,
         idles_2x_cache=idles_2x_cache,
         id_cel_picks=spec.get("id_cel_picks"),  # type: ignore[arg-type]
+        id_hold_x0s=spec.get("id_hold_x0s"),  # type: ignore[arg-type]
     )
     strips_json_p = out_dir / "id_strips.json"
     strips_json_p.write_text(json.dumps(id_strips, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -633,16 +639,17 @@ def _bake_identity_webp_strips(
     cels_2x_cache: Path | None = None,
     idles_2x_cache: Path | None = None,
     id_cel_picks: dict[int, Sequence[int]] | None = None,
+    id_hold_x0s: dict[int, float] | None = None,
 ) -> dict[str, object]:
-    """Bake 100% unsplit full-width (`360 x 174`) hold+idle vertical WebP strip (`holds_b64`, zero vertical seam!) + 12 crisp 0.90x 2-koma cels."""
+    """Bake 100% unsplit (`340 x 174`) full-card roaming hold+idle strip (`holds_b64`, zero seam!) + 12 crisp 0.89x roaming cels."""
     raw_spec = (idles_meta or {}).get("id_unsplit_spec")
     m_spec = raw_spec if isinstance(raw_spec, dict) else {
         "ret_hold": 1.15,
         "hold_q": 68,
         "hold_alpha_q": 80,
-        "ret_cel": 0.90,
-        "cel_q": 55,
-        "cel_alpha_q": 71,
+        "ret_cel": 0.89,
+        "cel_q": 54,
+        "cel_alpha_q": 70,
         "frames": [],
         "sequences": {"1": [["p1", 1]], "2": [["p2", 1]], "3": [["p3", 1]]},
     }
@@ -656,6 +663,10 @@ def _bake_identity_webp_strips(
     ret_crys = 1.15
     pad_h = 3
     pad_c = 2
+    act_x0 = {1: 306.0, 2: 0.0, 3: 274.0}
+    if id_hold_x0s:
+        for k_a, v_x in id_hold_x0s.items():
+            act_x0[int(k_a)] = float(np.clip(v_x, 0.0, ID_SVG_W - ID_HOLD_W))
 
     id_head: dict[int, tuple[float, float, float, float]] = {}
     for k, hk in ((1, "s1"), (2, "s2_body"), (3, "s3")):
@@ -668,17 +679,21 @@ def _bake_identity_webp_strips(
     p2c = hold_rgba["s2_crystal"][1]
     p3 = hold_rgba["s3"][1]
 
-    # 1. Build 100% unsplit full-width (`ID_HOLD_W = 360.0`) hold+idle tiles (eliminating Skia Decal border seam completely!)
+    # 1. Build 100% unsplit (`ID_HOLD_W = 340.0`) full-card roaming hold+idle tiles (ZERO divider clip, ZERO vertical seam!)
     hold_tiles: list[Image.Image] = []
     hold_rows: dict[str, int] = {}
+    hold_row_x0s: dict[str, float] = {"0": act_x0[1]}
     for k, src_m in ((1, p1), (2, p2), (3, p3)):
+        hx0_k = act_x0[k]
         hold_tiles.append(
             _face_spotlight_sharpen(
-                _warp_id_sub_tile(src_m, b_tx[k], b_ty, b_sc, *t_id_holds[k], ID_HOLD_X0, ID_HOLD_W, ret_hold, clip_left_of_divider=True),
+                _warp_id_sub_tile(src_m, b_tx[k], b_ty, b_sc, *t_id_holds[k], hx0_k, ID_HOLD_W, ret_hold, clip_left_of_divider=False),
                 face_amount=0.14,
             )
         )
-        hold_rows[f"p{k}"] = len(hold_tiles)
+        r_idx = len(hold_tiles)
+        hold_rows[f"p{k}"] = r_idx
+        hold_row_x0s[str(r_idx)] = hx0_k
 
     idle_boxes: dict[str, list[int]] = (idles_meta or {}).get("boxes") or {}  # type: ignore[assignment]
     if idles_meta is not None and idles_dir is not None:
@@ -686,17 +701,20 @@ def _bake_identity_webp_strips(
             if ik not in idle_boxes:
                 raise KeyError(f"Micro-idle frame {ik!r} missing from idles/meta.json boxes")
             k_act = int(ik[1])
+            hx0_k = act_x0[k_act]
             p2x_i = (idles_2x_cache / IDLE_2X_FILENAMES.get(ik, f"{ik}.png")) if idles_2x_cache is not None else None
             rgba_i, bx_f, by_f, sc_i = _load_frame_preferring_2x_png(idles_dir / f"{ik}.webp", idle_boxes[ik], p2x_i)
             hold_tiles.append(
                 _face_spotlight_sharpen(
                     _warp_id_sub_tile(
-                        rgba_i, bx_f, by_f, sc_i, *t_id_holds[k_act], ID_HOLD_X0, ID_HOLD_W, ret_hold, clip_left_of_divider=True
+                        rgba_i, bx_f, by_f, sc_i, *t_id_holds[k_act], hx0_k, ID_HOLD_W, ret_hold, clip_left_of_divider=False
                     ),
                     face_amount=0.14,
                 )
             )
-            hold_rows[ik] = len(hold_tiles)
+            r_idx = len(hold_tiles)
+            hold_rows[ik] = r_idx
+            hold_row_x0s[str(r_idx)] = hx0_k
 
     act_seqs: dict[str, list[list[object]]] = {}
     raw_seqs = m_spec.get("sequences") or {}
@@ -713,17 +731,18 @@ def _bake_identity_webp_strips(
 
     crys_tile = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *t_id_holds[2], ID_CRYS_X0, ID_CRYS_W, ret_crys)
     static_hold_tiles = [
-        _warp_id_sub_tile(p1, b_tx[1], b_ty, b_sc, *t_id_holds[1], ID_HOLD_X0, ID_HOLD_W, ret_static, clip_left_of_divider=True),
-        _warp_id_sub_tile(p2, b_tx[2], b_ty, b_sc, *t_id_holds[2], ID_HOLD_X0, ID_HOLD_W, ret_static, clip_left_of_divider=True),
-        _warp_id_sub_tile(p3, b_tx[3], b_ty, b_sc, *t_id_holds[3], ID_HOLD_X0, ID_HOLD_W, ret_static, clip_left_of_divider=True),
+        _warp_id_sub_tile(p1, b_tx[1], b_ty, b_sc, *t_id_holds[1], act_x0[1], ID_HOLD_W, ret_static, clip_left_of_divider=False),
+        _warp_id_sub_tile(p2, b_tx[2], b_ty, b_sc, *t_id_holds[2], act_x0[2], ID_HOLD_W, ret_static, clip_left_of_divider=False),
+        _warp_id_sub_tile(p3, b_tx[3], b_ty, b_sc, *t_id_holds[3], act_x0[3], ID_HOLD_W, ret_static, clip_left_of_divider=False),
     ]
     p2_full_im = static_hold_tiles[1].copy()
-    crys_full_hold = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *t_id_holds[2], ID_HOLD_X0, ID_HOLD_W, ret_static)
+    crys_full_hold = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *t_id_holds[2], act_x0[2], ID_HOLD_W, ret_static)
     p2_full_im.alpha_composite(crys_full_hold)
     static_hold_ims = [static_hold_tiles[0], p2_full_im, static_hold_tiles[2]]
 
     ker = (1.0, 2.0, 3.0, 2.0, 1.0)
     cel_tiles: list[Image.Image] = []
+    cel_row_x0s: dict[str, float] = {"0": act_x0[1]}
     for v_idx, k0, k1 in ((1, 1, 2), (2, 2, 3), (3, 3, 1)):
         m0, tx0, ty0 = t_id_holds[k0]
         m1, tx1, ty1 = t_id_holds[k1]
@@ -732,6 +751,7 @@ def _bake_identity_webp_strips(
 
         cels_rgba: list[np.ndarray] = []
         cels_box: list[tuple[float, float, float]] = []
+        cels_xspan_raw: list[tuple[float, float]] = []
         raw_cxs: list[float] = []
         raw_cys: list[float] = []
         raw_tops: list[float] = []
@@ -741,8 +761,15 @@ def _bake_identity_webp_strips(
             p2x_c = (cels_2x_cache / f"{vk}.png") if cels_2x_cache is not None else None
             rgba, bx_f, by_f, sc_i = _load_frame_preferring_2x_png(cel_dir / f"{vk}.webp", cels_meta[vk], p2x_c)
             cx_i, cy_i, top_i = _head_center_and_top(rgba, bx_f, by_f, sc_i)
+            ys_nz, xs_nz = np.where(rgba[:, :, 3] > 8)
+            if len(xs_nz) > 0:
+                x_lo_b = bx_f + float(xs_nz.min()) * sc_i
+                x_hi_b = bx_f + float(xs_nz.max() + 1) * sc_i
+            else:
+                x_lo_b, x_hi_b = cx_i - 80.0, cx_i + 80.0
             cels_rgba.append(rgba)
             cels_box.append((bx_f, by_f, sc_i))
+            cels_xspan_raw.append((x_lo_b, x_hi_b))
             raw_cxs.append(cx_i)
             raw_cys.append(cy_i)
             raw_tops.append(top_i)
@@ -784,6 +811,9 @@ def _bake_identity_webp_strips(
         )
         for src_idx in chosen_indices:
             bx_i, by_i, sc_i = cels_box[src_idx]
+            x_lo_b, x_hi_b = cels_xspan_raw[src_idx]
+            x_mid_card = 0.5 * ((ms[src_idx] * x_lo_b + txs[src_idx]) + (ms[src_idx] * x_hi_b + txs[src_idx]))
+            cx0_i = float(np.clip(round(x_mid_card - 0.5 * ID_CEL_W), 0.0, ID_SVG_W - ID_CEL_W))
             cel_tiles.append(
                 _face_spotlight_sharpen(
                     _warp_id_sub_tile(
@@ -794,14 +824,15 @@ def _bake_identity_webp_strips(
                         ms[src_idx],
                         txs[src_idx],
                         sm_tys[src_idx],
-                        ID_CEL_X0,
+                        cx0_i,
                         ID_CEL_W,
                         ret_cel,
-                        clip_left_of_divider=True,
+                        clip_left_of_divider=False,
                     ),
                     face_amount=0.26,
                 )
             )
+            cel_row_x0s[str(len(cel_tiles))] = cx0_i
 
     with tempfile.TemporaryDirectory() as td_s:
         td = Path(td_s)
@@ -820,7 +851,9 @@ def _bake_identity_webp_strips(
         "svg_h": ID_SVG_H,
         "hold_ms": int(m_spec.get("hold_ms", 2600)),
         "trans_ms": int(m_spec.get("trans_ms", 400)),
-        "hold_x0": ID_HOLD_X0,
+        "hold_x0": act_x0[1],
+        "hold_row_x0s": hold_row_x0s,
+        "static_hold_x0s": {str(k): act_x0[k] for k in (1, 2, 3)},
         "hold_w": ID_HOLD_W,
         "hold_ret": ret_hold,
         "hold_pad": pad_h,
@@ -837,6 +870,7 @@ def _bake_identity_webp_strips(
         "crys_sh": sh_cr,
         "crys_b64": crys_b64,
         "cel_x0": ID_CEL_X0,
+        "cel_row_x0s": cel_row_x0s,
         "cel_w": ID_CEL_W,
         "cel_pad": pad_c,
         "cel_th": th_c,

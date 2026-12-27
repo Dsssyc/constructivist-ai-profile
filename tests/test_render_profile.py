@@ -542,13 +542,20 @@ class RenderProfileTests(unittest.TestCase):
         # Strict <= 200 KB (< 200,000 bytes) invariant with 9 unsplit hold+idle tiles + 18 2-koma cels + full-card kinetic stage!
         self.assertLessEqual(size_bytes, 200_000, f"Identity signature exceeds 200 KB ceiling: {size_bytes:,} bytes")
         # Full 3-act character animation retained via Discourse-safe root-<svg> multi-layer CSS background strips (zero <image> tags!)
+        self.assertEqual(
+            rp._round_svg_d("M4.1 -70H19.8V-40.5H49.7Z", 0),
+            "M4 -70H20V-40H50Z",
+            "ndigits=0 must never strip integer tens-place zeros from rounded path coordinates",
+        )
         self.assertIn("@keyframes sig_bg", id_svg)
+        self.assertIn("@keyframes sigDodge", id_svg)
+        self.assertIn("@keyframes sigStarEsc", id_svg)
         self.assertIn("@keyframes sigShA", id_svg)
         self.assertIn("@keyframes sigShB", id_svg)
         self.assertIn("@keyframes sigRotA", id_svg)
         self.assertIn("@keyframes sigRetIn", id_svg)
-        self.assertIn("@keyframes sigLead2", id_svg)
-        self.assertIn("@keyframes sigShut2", id_svg)
+        self.assertNotIn("sigLead2", id_svg, "foreground shutters must not slice across the roaming character")
+        self.assertNotIn("sigShut2", id_svg, "stage wipes belong in Layer 4 (--bg-st) behind the character")
         self.assertNotIn("sigAmb", id_svg, "single-group rigid sticker translation must be replaced by multi-DOF choreography")
         self.assertNotIn("svis-s1", id_svg, "act-indicator pips must be removed")
         self.assertIn("data:image/webp;base64,", id_svg)
@@ -574,12 +581,19 @@ class RenderProfileTests(unittest.TestCase):
             self.assertGreater(b, a)
             # Act II merged crys/holds time grid keeps adjacent stops >= 20 ms apart (cycle 9,000 ms).
             self.assertGreaterEqual((b - a) / 100.0 * 9000.0, 19.9)
+        act_hold_xs: dict[int, float] = {}
         for act_idx, (p_lo, p_hi) in enumerate(((0.0, 27.7), (33.33, 61.0), (66.66, 94.3)), start=1):
-            # Extract 2nd layer (`holds_b64`) background-position across each act's 2,500ms hold span
+            # Extract 2nd layer (`holds_b64`) background-position across each act's hold span
             act_h_pos = {pos.split(",")[1].strip() for pct, pos in stops if p_lo <= float(pct) <= p_hi}
             self.assertGreaterEqual(
                 len(act_h_pos), 3, f"Act {act_idx} hold must animate across >=3 smooth unsplit micro-idle poses, got {act_h_pos}"
             )
+            sample_x_pct = float(next(iter(act_h_pos)).split()[0].rstrip("%"))
+            act_hold_xs[act_idx] = sample_x_pct
+        # Full-card roaming invariant: Act I perches Far-Right (>=95%), Act II pounces to Far-Left (<=5%), Act III lands Mid-Right!
+        self.assertGreaterEqual(act_hold_xs[1], 95.0)
+        self.assertLessEqual(act_hold_xs[2], 5.0)
+        self.assertTrue(65.0 <= act_hold_xs[3] <= 92.0, f"Expected Mid-Right perch for Act III, got {act_hold_xs[3]}%")
         # Zero volatile numbers / dates / telemetry labels / bottom GitHub URL
         for forbidden in ("COMMITS", "1Y CADENCE", "FEATURED REPOSITORIES", "GLOBAL METRICS", "DAILY SYNC", "UTC 20", "GITHUB.COM"):
             self.assertNotIn(forbidden, id_svg)

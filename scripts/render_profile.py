@@ -246,7 +246,9 @@ def shift_svg_path_x(d: str, dx: float) -> str:
 def _round_svg_d(d: str, ndigits: int = 1) -> str:
     def repl(m: re.Match[str]) -> str:
         val = float(m.group(0))
-        s = f"{val:.{ndigits}f}".rstrip("0").rstrip(".")
+        s = f"{val:.{ndigits}f}"
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
         return "0" if s in ("-0", "") else s
 
     return re.sub(r"-?\d+\.\d+", repl, d)
@@ -465,10 +467,9 @@ class GlyphEngine:
                 d = g["d"]
                 if d:
                     ch_key = ch if ch in (fd if fk_used == font_key else fb) else (ch.upper() if ch.upper() in fd else "·")
-                    d_dec = 0 if size_px <= 16.0 else 1
-                    gid = f"ig_{fk_used[0]}_{ord(ch_key):x}" if d_dec == 1 else f"ig_{fk_used[0]}0_{ord(ch_key):x}"
+                    gid = f"ig_{fk_used[0]}_{ord(ch_key):x}"
                     if gid not in glyph_defs:
-                        glyph_defs[gid] = f'<path id="{gid}" d="{_round_svg_d(d, d_dec)}"/>'
+                        glyph_defs[gid] = f'<path id="{gid}" d="{_round_svg_d(d, 1)}"/>'
                     placements.append((gid, x_cur))
                     bx0, _, bx1, _ = g["b"]
                     minx = min(minx, bx0 + x_cur)
@@ -2883,50 +2884,76 @@ def _encode_id_stage_svg_strip(
     acts: tuple[int, ...] = (0, 1, 2),
     include_wipe_rows: bool = False,
     dark_border_css_color: str | None = None,
+    force_dark: bool = False,
 ) -> tuple[str, int, int]:
-    """Build a crisp infinite-resolution vector `data:image/svg+xml;base64,...` 1-column stage strip (`x = 266..502`).
+    """Build a full-card (`626 x 174`, inner card `x=18..556, y=36..168`) vector `data:image/svg+xml;base64,...` board strip.
 
-    When `include_wipe_rows=True`, appends 6 progressive diagonal-shutter transition rows (2 per act transition)
-    so the right dark stage sweeps leftward across `x = 502 -> 274` directly into the left poster bay's 60fps wipe!
+    Lives in Layer 4 (bottom) of root `<svg>`'s `background-image` so the roaming 2.5D catgirl (Layers 1..3)
+    pops cleanly IN FRONT OF the card roof (`y < 36`), left border (`x < 18` in Act II), and right border (`x > 556` in Acts I & III)!
     """
+    if theme.card_bg == "#0C0E14":
+        l_bg, l_alt = "#F4F6FB", "#DFE5F2"
+        d_bg, d_alt = theme.card_bg, theme.card_alt
+    else:
+        l_bg, l_alt = theme.card_bg, theme.card_alt
+        d_bg, d_alt = "#121124", "#211E42"
+
+    init_bg, init_alt = (d_bg, d_alt) if force_dark else (l_bg, l_alt)
+    base_css = f".cb{{fill:{init_bg}}}.ca{{fill:{init_alt}}}#bd{{stroke:{border_css_color}}}"
+    if dark_border_css_color and not force_dark:
+        style_xml = (
+            f"<style>{base_css}"
+            f"@media(prefers-color-scheme:dark){{.cb{{fill:{d_bg}}}.ca{{fill:{d_alt}}}#bd{{stroke:{dark_border_css_color}}}}}"
+            f"</style>"
+        )
+    else:
+        style_xml = f"<style>{base_css}</style>"
+
+    # Act 0 (Act I): Nameplate bay on Left (18..304), Dark Twin-Star Stage on Right (304..556)
+    # Act 1 (Act II): Mirrored Dark Chase-Beam Stage on Left (18..292), Nameplate bay on Right (292..556)
+    # Act 2 (Act III): Nameplate bay on Left (18..282), Crossed-X Stage on Mid-Right (282..556)
     bg_acts = [
         (
-            f'<polygon points="266,36 502,36 502,168 266,168" fill="{theme.stage_dark}"/>'
-            f'<polygon points="274,168 304,36 414,108" fill="{theme.stage_mid}"/>'
-            f'<polygon points="414,108 502,36 502,128" fill="{theme.stage_mid}"/>'
-            f"{star4_poly(408, 102, 68, 19.5, theme.accent)}"
-            f'<g transform="translate(408 102) rotate(45) translate(-408 -102)">{star4_poly(408, 102, 52, 14.5, theme.accent_alt)}</g>'
-            f"{star4_poly(480, 52, 10.5, 3.0, theme.stage_light)}"
-            f"{star4_poly(322, 142, 7.5, 2.1, theme.accent_alt)}"
+            '<rect x="18" y="36" width="538" height="132" class="cb"/>'
+            '<polygon points="18,36 196,36 122,88 18,70" class="ca" opacity="0.58"/>'
+            '<polygon points="316,36 556,36 556,168 286,168" fill="' + theme.stage_dark + '"/>'
+            '<polygon points="290,168 320,36 436,108" fill="' + theme.stage_mid + '"/>'
+            '<polygon points="436,108 556,36 556,132" fill="' + theme.stage_mid + '"/>'
+            f"{star4_poly(436, 102, 66, 19.0, theme.accent)}"
+            f'<g transform="translate(436 102) rotate(45) translate(-436 -102)">{star4_poly(436, 102, 50, 14.0, theme.accent_alt)}</g>'
+            f"{star4_poly(524, 52, 10.5, 3.0, theme.stage_light)}"
+            f"{star4_poly(338, 142, 7.5, 2.1, theme.accent_alt)}"
+            '<polygon points="312,36 316.2,36 286.2,168 282,168" fill="' + theme.accent + '"/>'
         ),
         (
-            f'<polygon points="266,36 502,36 502,168 266,168" fill="{theme.stage_dark}"/>'
-            f'<polygon points="304,36 438,36 490,168 274,168" fill="{theme.stage_mid}"/>'
-            f'<polygon points="342,168 444,36 462,36 360,168" fill="{theme.accent}"/>'
-            f'<polygon points="366,168 468,36 476,36 374,168" fill="{theme.accent_alt}"/>'
-            f"{star4_poly(338, 56, 10.0, 2.8, theme.stage_light)}"
-            f"{star4_poly(482, 138, 8.5, 2.4, theme.accent)}"
+            '<rect x="18" y="36" width="538" height="132" class="cb"/>'
+            '<polygon points="366,168 432,36 556,36 556,168" class="ca" opacity="0.56"/>'
+            '<polygon points="18,36 274,36 304,168 18,168" fill="' + theme.stage_dark + '"/>'
+            '<polygon points="18,36 196,36 254,168 18,168" fill="' + theme.stage_mid + '"/>'
+            '<polygon points="64,168 170,36 188,36 82,168" fill="' + theme.accent + '"/>'
+            '<polygon points="90,168 196,36 204,36 98,168" fill="' + theme.accent_alt + '"/>'
+            f"{star4_poly(58, 56, 10.0, 2.8, theme.stage_light)}"
+            f"{star4_poly(238, 138, 8.5, 2.4, theme.accent)}"
+            '<polygon points="274,36 278.2,36 308.2,168 304,168" fill="' + theme.accent_alt + '"/>'
         ),
         (
-            f'<polygon points="266,36 502,36 502,168 266,168" fill="{theme.stage_dark}"/>'
-            f'<polygon points="312,36 330,36 480,168 462,168" fill="{theme.accent}" opacity="0.88"/>'
-            f'<polygon points="462,36 480,36 330,168 312,168" fill="{theme.accent_alt}" opacity="0.82"/>'
-            f"{star4_poly(400, 98, 58, 16.0, theme.stage_mid)}"
-            f"{star4_poly(338, 54, 9.2, 2.6, theme.stage_light)}"
-            f"{star4_poly(480, 142, 9.2, 2.6, theme.stage_light)}"
+            '<rect x="18" y="36" width="538" height="132" class="cb"/>'
+            '<polygon points="18,36 178,36 112,84 18,68" class="ca" opacity="0.55"/>'
+            '<polygon points="292,36 556,36 556,168 262,168" fill="' + theme.stage_dark + '"/>'
+            '<polygon points="328,36 346,36 512,168 494,168" fill="' + theme.accent + '" opacity="0.88"/>'
+            '<polygon points="494,36 512,36 346,168 328,168" fill="' + theme.accent_alt + '" opacity="0.82"/>'
+            f"{star4_poly(420, 98, 58, 16.0, theme.stage_mid)}"
+            f"{star4_poly(336, 54, 9.2, 2.6, theme.stage_light)}"
+            f"{star4_poly(522, 142, 9.2, 2.6, theme.stage_light)}"
+            '<polygon points="288,36 292.2,36 262.2,168 258,168" fill="' + theme.accent + '"/>'
         ),
     ]
     th = 174
     pad = 4
     rows_xml: list[str] = []
-    style_xml = (
-        f"<style>#bd{{stroke:{border_css_color}}}@media(prefers-color-scheme:dark){{#bd{{stroke:{dark_border_css_color}}}}}</style>"
-        if dark_border_css_color
-        else f"<style>#bd{{stroke:{border_css_color}}}</style>"
-    )
     defs_xml: list[str] = [
-        '<clipPath id="cSt"><rect x="266" y="36" width="236" height="132" rx="3"/></clipPath>',
-        '<path id="bd" d="M266 36 H499 A3 3 0 0 1 502 39 V165 A3 3 0 0 1 499 168 H266" fill="none" stroke-width="2.3"/>',
+        '<clipPath id="cSt"><rect x="18" y="36" width="538" height="132" rx="3"/></clipPath>',
+        '<rect id="bd" x="18" y="36" width="538" height="132" rx="3" fill="none" stroke-width="2.3"/>',
     ]
     used_acts = sorted(set(acts) | ({0, 1, 2} if include_wipe_rows else set()))
     for ai in used_acts:
@@ -2935,37 +2962,59 @@ def _encode_id_stage_svg_strip(
     for idx_r, act_i in enumerate(acts):
         dy = idx_r * (th + pad)
         rows_xml.append(
-            f'<g transform="translate(-266 {dy})"><g clip-path="url(#cSt)"><use href="#a{act_i}"/></g><use href="#bd"/></g>'
+            f'<g transform="translate(0 {dy})"><g clip-path="url(#cSt)"><use href="#a{act_i}"/></g><use href="#bd"/></g>'
         )
 
     if include_wipe_rows:
-        # Rows 3..8: 2 progressive right-to-left diagonal wipe frames per transition (x_lead = 434, then x_lead = 338)
-        defs_xml.extend(
-            [
-                '<clipPath id="cwA"><polygon points="434,36 510,36 510,168 404,168"/></clipPath>',
-                '<clipPath id="cwB"><polygon points="338,36 510,36 510,168 308,168"/></clipPath>',
-                f'<g id="swA"><polygon points="418,36 436,36 406,168 388,168" fill="{theme.accent}"/><polygon points="436,36 444,36 414,168 406,168" fill="{theme.accent_alt}"/></g>',
-                f'<g id="swB"><polygon points="322,36 340,36 310,168 292,168" fill="{theme.accent}"/><polygon points="340,36 348,36 318,168 310,168" fill="{theme.accent_alt}"/></g>',
-            ]
-        )
+        # Staged Dark-Stage Wipe (zero double-white washout in Light mode!):
+        # - 1->2 sweeps LTR (x_top=284 covers a0's left white with a1's left dark -> full-card dark stage at mid-pounce! Then 435 unveils a1's right bay);
+        # - 2->3 sweeps RTL (x_top=290 covers a1's right white with a2's right dark -> full-card dark stage at mid-spin! Then 145 unveils a2's left bay);
+        # - 3->1 sweeps RTL across the right dark stage (450 -> 330).
+        wipe_specs = [
+            (0, 1, "ltr", 274, True),
+            (0, 1, "ltr", 435, False),
+            (1, 2, "rtl", 292, True),
+            (1, 2, "rtl", 145, False),
+            (2, 0, "rtl", 450, False),
+            (2, 0, "rtl", 330, False),
+        ]
         next_idx = len(acts)
-        for tr_i in (0, 1, 2):
-            nxt_i = (tr_i + 1) % 3
-            for cid, sid in (("cwA", "swA"), ("cwB", "swB")):
-                dy = next_idx * (th + pad)
+        for tr_i, nxt_i, wdir, x_top, full_dark in wipe_specs:
+            x_bot = x_top - 28 if wdir == "rtl" else x_top + 28
+            cid = f"cw{next_idx}"
+            if wdir == "rtl":
+                c_pts = f"{x_top},36 560,36 560,168 {x_bot},168"
+                s_pts1 = f"{x_top - 14},36 {x_top + 2},36 {x_bot + 2},168 {x_bot - 14},168"
+                s_pts2 = f"{x_top + 2},36 {x_top + 9},36 {x_bot + 9},168 {x_bot + 2},168"
+            else:
+                c_pts = f"14,36 {x_top},36 {x_bot},168 14,168"
+                s_pts1 = f"{x_top - 2},36 {x_top + 14},36 {x_bot + 14},168 {x_bot - 2},168"
+                s_pts2 = f"{x_top - 9},36 {x_top - 2},36 {x_bot - 2},168 {x_bot - 9},168"
+            dy = next_idx * (th + pad)
+            if full_dark:
                 rows_xml.append(
-                    f'<g transform="translate(-266 {dy})">'
-                    f'<g clip-path="url(#cSt)"><use href="#a{tr_i}"/><g clip-path="url(#{cid})"><use href="#a{nxt_i}"/></g><use href="#{sid}"/></g>'
+                    f'<g transform="translate(0 {dy})"><g clip-path="url(#cSt)">'
+                    f'<rect x="18" y="36" width="538" height="132" fill="{theme.stage_dark}"/>'
+                    f'<polygon points="96,168 216,36 420,36 300,168" fill="{theme.stage_mid}"/>'
+                    f'<polygon points="{s_pts1}" fill="{theme.accent}"/><polygon points="{s_pts2}" fill="{theme.accent_alt}"/>'
+                    f'</g><use href="#bd"/></g>'
+                )
+            else:
+                defs_xml.append(f'<clipPath id="{cid}"><polygon points="{c_pts}"/></clipPath>')
+                rows_xml.append(
+                    f'<g transform="translate(0 {dy})">'
+                    f'<g clip-path="url(#cSt)"><use href="#a{tr_i}"/><g clip-path="url(#{cid})"><use href="#a{nxt_i}"/></g>'
+                    f'<polygon points="{s_pts1}" fill="{theme.accent}"/><polygon points="{s_pts2}" fill="{theme.accent_alt}"/></g>'
                     f'<use href="#bd"/></g>'
                 )
-                next_idx += 1
+            next_idx += 1
 
     n_total = len(rows_xml)
     sh = n_total * th + (n_total - 1) * pad
     strip_svg = re.sub(
         r"(\d)\.0(?!\d)",
         r"\1",
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 {sh}" width="360" height="{sh}">'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 626 {sh}" width="626" height="{sh}">'
         f'{style_xml}<defs>{"".join(defs_xml)}</defs>{"".join(rows_xml)}</svg>',
     )
     return base64.b64encode(strip_svg.encode("utf-8")).decode("ascii"), th, sh
@@ -2982,13 +3031,13 @@ def build_identity_signature_svg(
     cjk_font_path: str | None = None,
     char_dir_override: Path | None = None,
 ) -> str:
-    """Build a <= 195 KB (< 200 KB) 680x174 3-act 2.5D Pop-Out evergreen identity signature SVG.
+    """Build a <= 196 KB (< 200 KB) 626x174 Full-Card Roaming 2.5D Pop-Out evergreen identity signature SVG.
 
     - Zero `<image>` tags and 100% Discourse `UploadCreator::ALLOWED_SVG_ELEMENTS` compliant for direct forum upload.
-    - Renders 1.46x Retina Lanczos-downsampled `1536x1024` master keyframes + 18 `2 コマ` RealESRGAN transition cels
-      via multi-layer responsive `%` CSS `background-image` strips on root `<svg>`, preserving 100% original raster detail!
-    - Shortened & narrowed inner card (`x=4..556, y=36..168`, `552x132 px`, no bottom GitHub URL) so 100% of Act I's
-      swirling hair, Act II's floating twin crystal, Act III's curled tail, and top cat ears/hands pop out uncut.
+    - Full-card playground (`x=18..556, y=36..168` unified board in Layer 4 `var(--bg-st)` behind character Layers 1..3):
+      Act I perches Far-Right (nameplate on Left) -> `1->2` chases a 60fps fleeing golden star Right-to-Left across the card
+      while the `DsssΛc` nameplate & ribbons dodge Left-to-Right -> Act II perches Far-Left -> `2->3` spins Left-to-Mid-Right
+      while nameplate dodges back Left -> `3->1` executes a 360-deg turnaround leap to Far-Right with a landing shockwave hop!
     """
     if signature_theme not in ("auto", "light", "dark"):
         raise ValueError(f"signature_theme must be 'auto', 'light', or 'dark', got {signature_theme!r}")
@@ -3022,9 +3071,8 @@ def build_identity_signature_svg(
     c_muted = "var(--sc-muted)"
     c_strip_bg = "var(--sc-strip-bg)"
     c_strip_fg = "var(--sc-strip-fg)"
-    c_border = "var(--sc-border)"
 
-    # 1. Compact Swiss/Constructivist Left Poster Bay inside narrowed card (x = 4..304, y = 36..168, zero dead gap before divider!)
+    # 1. Reactive Dodging Nameplate + Specialty Ribbons (`x = 26..284` at rest; shifts `+266px` to `x = 292..550` in Act II!)
     svg_w = float(strips["svg_w"])
     svg_w_i = round(svg_w)
     glyph_defs: dict[str, str] = {}
@@ -3040,75 +3088,70 @@ def build_identity_signature_svg(
             "{{MUTED}}": c_muted,
         }.items():
             wm_raw = wm_raw.replace(tok, val)
-        wm_hero = f'<g transform="translate(20 97) scale(0.5)">{wm_raw}</g>'
+        wm_hero = f'<g transform="translate(32 97) scale(0.5)">{wm_raw}</g>'
     else:
         sz_wm = 42.0 if len(owner) <= 10 else (33.0 if len(owner) <= 16 else 25.0)
-        g_wm, w_wm = ge.text_use_g(owner, 20.0, 96.5, sz_wm, c_ink1, glyph_defs, "archivo", tracking_em=0.02, max_w=228.0)
+        g_wm, w_wm = ge.text_use_g(owner, 32.0, 96.5, sz_wm, c_ink1, glyph_defs, "archivo", tracking_em=0.02, max_w=222.0)
         bar_h = max(26.0, sz_wm * 0.74)
-        wm_hero = g_wm + f'<rect x="{20.0 + w_wm + 7.5:.1f}" y="{97.0 - bar_h:.1f}" width="6.0" height="{bar_h:.1f}" fill="{theme.accent}"/>'
+        wm_hero = g_wm + f'<rect x="{32.0 + w_wm + 7.5:.1f}" y="{97.0 - bar_h:.1f}" width="6.0" height="{bar_h:.1f}" fill="{theme.accent}"/>'
 
-    g_r1, w_r1 = ge.text_use_g(rib1, 35.0, 124.8, 11.4, c_strip_fg, glyph_defs, "bebas", tracking_em=0.145, max_w=232.0)
-    g_r2, w_r2 = ge.text_use_g(rib2, 30.5, 150.0, 11.2, c_ink1, glyph_defs, "bebas", tracking_em=0.145, max_w=222.0)
-    r1_x1 = min(286.0, max(180.0, 35.0 + w_r1 + 13.0))
-    r2_x1 = min(276.0, max(168.0, 30.5 + w_r2 + 13.0))
+    g_r1, w_r1 = ge.text_use_g(rib1, 45.0, 124.8, 11.4, c_strip_fg, glyph_defs, "bebas", tracking_em=0.14, max_w=224.0)
+    g_r2, w_r2 = ge.text_use_g(rib2, 40.5, 150.0, 11.2, c_ink1, glyph_defs, "bebas", tracking_em=0.14, max_w=214.0)
+    r1_x1 = min(286.0, max(188.0, 45.0 + w_r1 + 12.0))
+    r2_x1 = min(276.0, max(176.0, 40.5 + w_r2 + 12.0))
     poster_identity_fg = (
         f"{wm_hero}"
-        f'<polygon points="28,111.5 {r1_x1:.1f},111.5 {r1_x1 - 5.0:.1f},129.5 23,129.5" fill="{c_strip_bg}"/>'
-        f'<polygon points="21,111.5 26,111.5 21,129.5 16,129.5" fill="{theme.accent}"/>'
-        f'<polygon points="23.5,137 {r2_x1:.1f},137 {r2_x1 - 5.0:.1f},154.5 18.5,154.5" fill="{c_alt}"/>'
-        f'<polygon points="16.5,137 21.5,137 16.5,154.5 11.5,154.5" fill="{theme.accent_alt}"/>'
+        f'<polygon points="38,111.5 {r1_x1:.1f},111.5 {r1_x1 - 5.0:.1f},129.5 33,129.5" fill="{c_strip_bg}"/>'
+        f'<polygon points="31,111.5 36,111.5 31,129.5 26,129.5" fill="{theme.accent}"/>'
+        f'<polygon points="33.5,137 {r2_x1:.1f},137 {r2_x1 - 5.0:.1f},154.5 28.5,154.5" fill="{c_alt}"/>'
+        f'<polygon points="26.5,137 31.5,137 26.5,154.5 21.5,154.5" fill="{theme.accent_alt}"/>'
         f"{g_r1}{g_r2}"
-        f'<path d="M304.5 36 H7 A3 3 0 0 0 4 39 V165 A3 3 0 0 0 7 168 H274.5" fill="none" stroke="{c_border}" stroke-width="2.3"/>'
-        f'<polygon points="302,34.85 306.2,34.85 276.2,169.15 272,169.15" fill="{theme.accent}"/>'
     )
 
-    # 2. Left Poster 3-Act Multi-Degree-of-Freedom Constructivist Choreography (divider x=304 top -> 274 bottom, y=36..168):
-    # Independent architectural plate parallax (`.sig-pl-a/b`), opposite-axis beam shear (`.sig-bm-a/b`, `.sig-bm-x1/x2`),
-    # centered 90-deg mechanical star indexing & counter-rotation (`.sig-st-a/b`), Act II 3-part compass lock-on reticle
-    # (`.sig-ret-in/cal/rng`), and 3-beat staggered transition cascade (`.sig-ld*` scout slash + `.sig-sh*` stepped shutter)!
-    st_big_0 = star4_poly(0, 0, 15.2, 4.2, theme.accent)
-    st_sm_0 = star4_poly(0, 0, 8.4, 2.3, theme.accent_alt)
-    ret_star_0 = star4_poly(0, 0, 16.5, 4.5, "none", theme.accent)
+    # 2. Multi-Degree-of-Freedom 60fps Constructivist Kinetic Accents riding inside the open Nameplate Bay (`sigBayClip`)
+    st_big_0 = star4_poly(0, 0, 14.5, 4.0, theme.accent)
+    st_sm_0 = star4_poly(0, 0, 8.0, 2.2, theme.accent_alt)
+    ret_star_0 = star4_poly(0, 0, 15.5, 4.3, "none", theme.accent)
     ret_cal_0 = (
-        f'<path d="M0 -25V-15M0 15V25M-25 0H-15M15 0H25'
-        f'M-17 -11V-17H-11M11 -17H17V-11M17 11V17H11M-11 17H-17V11" '
+        f'<path d="M0 -24V-14M0 14V24M-24 0H-14M14 0H24'
+        f'M-16 -10V-16H-10M10 -16H16V-10M16 10V16H10M-10 16H-16V10" '
         f'fill="none" stroke="{theme.accent_alt}" stroke-width="1.25"/>'
     )
-    ret_rng_0 = f'<polygon points="0,-22 22,0 0,22 -22,0" fill="none" stroke="{theme.accent}" stroke-width="1.0"/>'
+    ret_rng_0 = f'<polygon points="0,-21 21,0 0,21 -21,0" fill="none" stroke="{theme.accent}" stroke-width="1.0"/>'
 
     lbg_s1 = (
-        f'<rect x="4" y="36" width="302" height="132" fill="{c_bg}"/>'
-        f'<polygon class="sig-pl-a" points="4,36 172,36 100,88 4,70" fill="{c_alt}" opacity="0.72"/>'
-        f'<polygon class="sig-pl-b" points="4,142 288,124 278,168 4,168" fill="{c_alt}" opacity="0.54"/>'
-        f'<polygon class="sig-bm-a" points="180,188 224,16 238,16 194,188" fill="{theme.accent}" opacity="0.22"/>'
-        f'<polygon class="sig-bm-b" points="202,188 246,16 254,16 210,188" fill="{theme.accent_alt}" opacity="0.28"/>'
-        f'<g transform="translate(253 68)"><g class="sig-st-a">{st_big_0}</g></g>'
-        f'<g transform="translate(271 53)"><g class="sig-st-b">{st_sm_0}</g></g>'
+        f'<polygon class="sig-pl-a" points="18,36 182,36 112,86 18,68" fill="{c_alt}" opacity="0.65"/>'
+        f'<polygon class="sig-pl-b" points="18,144 278,126 270,168 18,168" fill="{c_alt}" opacity="0.48"/>'
+        f'<polygon class="sig-bm-a" points="188,188 232,16 245,16 201,188" fill="{theme.accent}" opacity="0.22"/>'
+        f'<polygon class="sig-bm-b" points="210,188 254,16 262,16 218,188" fill="{theme.accent_alt}" opacity="0.28"/>'
+        f'<g transform="translate(254 66)"><g class="sig-st-a">{st_big_0}</g></g>'
+        f'<g transform="translate(271 52)"><g class="sig-st-b">{st_sm_0}</g></g>'
     )
     lbg_s2 = (
-        f'<rect x="4" y="36" width="302" height="132" fill="{c_bg}"/>'
-        f'<polygon class="sig-pl-b" points="128,168 192,36 286,36 222,168" fill="{c_alt}" opacity="0.78"/>'
-        f'<polygon class="sig-pl-a" points="4,36 122,36 76,78 4,62" fill="{c_alt}" opacity="0.48"/>'
-        f'<polygon class="sig-bm-b" points="162,188 234,16 248,16 176,188" fill="{theme.accent_alt}" opacity="0.27"/>'
-        f'<polygon class="sig-bm-a" points="186,188 258,16 266,16 194,188" fill="{theme.accent}" opacity="0.23"/>'
-        f'<g transform="translate(248 68)">'
+        f'<polygon class="sig-pl-b" points="132,168 196,36 282,36 218,168" fill="{c_alt}" opacity="0.68"/>'
+        f'<polygon class="sig-pl-a" points="18,36 132,36 84,78 18,62" fill="{c_alt}" opacity="0.45"/>'
+        f'<polygon class="sig-bm-b" points="168,188 238,16 250,16 180,188" fill="{theme.accent_alt}" opacity="0.26"/>'
+        f'<polygon class="sig-bm-a" points="190,188 260,16 268,16 198,188" fill="{theme.accent}" opacity="0.22"/>'
+        f'<g transform="translate(250 66)">'
         f'<g class="sig-ret-rng">{ret_rng_0}</g>'
         f'<g class="sig-ret-cal">{ret_cal_0}</g>'
         f'<g class="sig-ret-in">{ret_star_0}</g>'
         f"</g>"
-        f'<g transform="translate(269 51)"><g class="sig-st-b">{st_sm_0}</g></g>'
+        f'<g transform="translate(270 50)"><g class="sig-st-b">{st_sm_0}</g></g>'
     )
     lbg_s3 = (
-        f'<rect x="4" y="36" width="302" height="132" fill="{c_bg}"/>'
-        f'<polygon class="sig-pl-a" points="4,36 154,36 92,84 4,68" fill="{c_alt}" opacity="0.64"/>'
-        f'<polygon class="sig-pl-b" points="192,168 308,94 308,168" fill="{c_alt}" opacity="0.68"/>'
-        f'<polygon class="sig-bm-x1" points="154,18 170,18 288,186 272,186" fill="{theme.accent}" opacity="0.23"/>'
-        f'<polygon class="sig-bm-x2" points="274,18 288,18 170,186 156,186" fill="{theme.accent_alt}" opacity="0.27"/>'
-        f'<g transform="translate(222 74)"><g class="sig-st-a">{star4_poly(0, 0, 13.8, 3.9, theme.accent)}</g></g>'
-        f'<g transform="translate(265 55)"><g class="sig-st-b">{st_sm_0}</g></g>'
+        f'<polygon class="sig-pl-a" points="18,36 164,36 100,84 18,68" fill="{c_alt}" opacity="0.58"/>'
+        f'<polygon class="sig-pl-b" points="192,168 286,102 286,168" fill="{c_alt}" opacity="0.58"/>'
+        f'<polygon class="sig-bm-x1" points="162,18 176,18 284,186 270,186" fill="{theme.accent}" opacity="0.22"/>'
+        f'<polygon class="sig-bm-x2" points="272,18 284,18 176,186 164,186" fill="{theme.accent_alt}" opacity="0.26"/>'
+        f'<g transform="translate(232 70)"><g class="sig-st-a">{star4_poly(0, 0, 13.4, 3.8, theme.accent)}</g></g>'
+        f'<g transform="translate(268 54)"><g class="sig-st-b">{st_sm_0}</g></g>'
     )
 
-    hold_x0, hold_w = float(strips["hold_x0"]), float(strips["hold_w"])
+    hold_x0_default, hold_w = float(strips["hold_x0"]), float(strips["hold_w"])
+    hold_row_x0s: dict[int, float] = {int(k): float(v) for k, v in (strips.get("hold_row_x0s") or {}).items()}
+    static_hold_x0s: dict[int, float] = {int(k): float(v) for k, v in (strips.get("static_hold_x0s") or {}).items()}
+    cel_row_x0s: dict[int, float] = {int(k): float(v) for k, v in (strips.get("cel_row_x0s") or {}).items()}
     glyph_defs_joined = "".join(glyph_defs.values())
     safe_owner = owner.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -3134,13 +3177,14 @@ def build_identity_signature_svg(
         act_idx = pose_override
         active_lbg = {1: lbg_s1, 2: lbg_s2, 3: lbg_s3}[act_idx]
         sh_b64 = strips["static_holds_b64"][str(act_idx)]
-        sz_1row = f"{(hold_w / svg_w) * 100.0:.4f}% 100%"
-        xp_h = x_pct(hold_x0, hold_w)
+        sz_h_1row = f"{(hold_w / svg_w) * 100.0:.4f}% 100%"
+        xp_h_st = x_pct(static_hold_x0s.get(act_idx, hold_x0_default), hold_w)
+        bay_tx = 266 if act_idx == 2 else (-10 if act_idx == 3 else 0)
         if signature_theme == "light":
             st_1_b64, _, _ = _encode_id_stage_svg_strip(theme, light_border, acts=(act_idx - 1,))
             st_css = f'    svg{{{light_vars};--bg-st:url("data:image/svg+xml;base64,{st_1_b64}")}}'
         elif signature_theme == "dark":
-            st_1_b64, _, _ = _encode_id_stage_svg_strip(theme, dark_border, acts=(act_idx - 1,))
+            st_1_b64, _, _ = _encode_id_stage_svg_strip(theme, dark_border, acts=(act_idx - 1,), force_dark=True)
             st_css = f'    svg{{{dark_vars};--bg-st:url("data:image/svg+xml;base64,{st_1_b64}")}}'
         else:
             st_1_b64, _, _ = _encode_id_stage_svg_strip(
@@ -3154,20 +3198,22 @@ def build_identity_signature_svg(
         static_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w_i} 174" width="{svg_w_i}" height="174" role="img" aria-label="{safe_owner} // GitHub Identity Signature">
   <style>
 {st_css}
-    svg{{background-image:url("data:image/webp;base64,{sh_b64}"),var(--bg-st);background-repeat:no-repeat;background-size:{sz_1row},{sz_1row};background-position:{xp_h} 0%,{xp_h} 0%}}
+    svg{{background-image:url("data:image/webp;base64,{sh_b64}"),var(--bg-st);background-repeat:no-repeat;background-size:{sz_h_1row},100% 100%;background-position:{xp_h_st} 0%,0% 0%}}
   </style>
   <defs>
-    <clipPath id="sigLeftClip"><polygon points="4,36 304,36 274,168 4,168"/></clipPath>
+    <clipPath id="sigCardClip"><rect x="18" y="36" width="538" height="132" rx="3"/></clipPath>
+    <clipPath id="sigBayClip"><rect x="18" y="36" width="268" height="132"/></clipPath>
     {glyph_defs_joined}
   </defs>
-  <g clip-path="url(#sigLeftClip)">{active_lbg}</g>
-  {poster_identity_fg}
+  <g clip-path="url(#sigCardClip)">
+    <g transform="translate({bay_tx} 0)"><g clip-path="url(#sigBayClip)">{active_lbg}</g>{poster_identity_fg}</g>
+  </g>
 </svg>
 """
         ET.fromstring(static_svg)
         return static_svg
 
-    # Animated 3-act cycle: 9,000 ms = 3 acts x 3,000 ms (2,500 ms 2-wave hold + 6 x 83.333 ms = 500 ms 2-koma transition!)
+    # Animated 3-act cycle: 9,000 ms = 3 acts x 3,000 ms (2,600 ms 2-wave hold + 4 x 100 ms = 400 ms cross-card roaming transition!)
     n_cels = int(strips["n_cels_per_act"])
     hold_pad = int(strips.get("hold_pad", 3))
     th_h, sh_h = int(strips["hold_th"]), int(strips["hold_sh"])
@@ -3175,36 +3221,35 @@ def build_identity_signature_svg(
     act_seqs: dict[str, Any] = strips.get("act_seqs") or {}
     crys_x0, crys_w = float(strips["crys_x0"]), float(strips["crys_w"])
     crys_pad = int(strips.get("crys_pad", 3))
-    crys_ret = float(strips.get("crys_ret", 1.46))
+    crys_ret = float(strips.get("crys_ret", 1.15))
     th_cr, sh_cr = int(strips["crys_th"]), int(strips["crys_sh"])
-    cel_x0, cel_w = float(strips["cel_x0"]), float(strips["cel_w"])
+    cel_x0_default, cel_w = float(strips["cel_x0"]), float(strips["cel_w"])
     pad_c = int(strips["cel_pad"])
     th_c, sh_c = int(strips["cel_th"]), int(strips["cel_sh"])
 
     if signature_theme == "light":
         st_b64, th_st, sh_st = _encode_id_stage_svg_strip(theme, light_border, acts=(0, 1, 2), include_wipe_rows=True)
-        theme_bg_css = f'    svg{{{light_vars};--bg-st:url("data:image/svg+xml;base64,{st_b64}")}}'
+        theme_bg_css = f'svg{{{light_vars};--bg-st:url("data:image/svg+xml;base64,{st_b64}")}}'
     elif signature_theme == "dark":
-        st_b64, th_st, sh_st = _encode_id_stage_svg_strip(theme, dark_border, acts=(0, 1, 2), include_wipe_rows=True)
-        theme_bg_css = f'    svg{{{dark_vars};--bg-st:url("data:image/svg+xml;base64,{st_b64}")}}'
+        st_b64, th_st, sh_st = _encode_id_stage_svg_strip(
+            theme, dark_border, acts=(0, 1, 2), include_wipe_rows=True, force_dark=True
+        )
+        theme_bg_css = f'svg{{{dark_vars};--bg-st:url("data:image/svg+xml;base64,{st_b64}")}}'
     else:
         st_b64, th_st, sh_st = _encode_id_stage_svg_strip(
             theme, light_border, acts=(0, 1, 2), include_wipe_rows=True, dark_border_css_color=dark_border
         )
         theme_bg_css = (
-            f'    svg{{{light_vars};--bg-st:url("data:image/svg+xml;base64,{st_b64}")}}\n'
-            f"    @media (prefers-color-scheme:dark){{svg{{{dark_vars}}}}}"
+            f'svg{{{light_vars};--bg-st:url("data:image/svg+xml;base64,{st_b64}")}}\n'
+            f"@media (prefers-color-scheme:dark){{svg{{{dark_vars}}}}}"
         )
 
     sz_cr = f"{(crys_w / svg_w) * 100.0:.4f}% {(sh_cr / float(th_cr)) * 100.0:.4f}%"
     sz_h = f"{(hold_w / svg_w) * 100.0:.4f}% {(sh_h / float(th_h)) * 100.0:.4f}%"
     sz_c = f"{(cel_w / svg_w) * 100.0:.4f}% {(sh_c / float(th_c)) * 100.0:.4f}%"
-    sz_st = f"{(hold_w / svg_w) * 100.0:.4f}% {(sh_st / float(th_st)) * 100.0:.4f}%"
+    sz_st = f"100% {(sh_st / float(th_st)) * 100.0:.4f}%"
 
     xp_cr = x_pct(crys_x0, crys_w)
-    xp_h = x_pct(hold_x0, hold_w)
-    xp_c = x_pct(cel_x0, cel_w)
-    xp_st = x_pct(hold_x0, hold_w)
 
     def pos_tuple(cr_row: int, h_row: int, c_row: int, st_row: int, cr_dy_px: float = 0.0) -> str:
         if cr_row == 0:
@@ -3212,13 +3257,15 @@ def build_identity_signature_svg(
         else:
             y_px = cr_row * (th_cr + crys_pad) - cr_dy_px * crys_ret
             p_cr = f"{xp_cr} {_fmt_pct((y_px / float(sh_cr - th_cr)) * 100.0, 3)}"
-        p_h = f"{xp_h} {y_pct(h_row, th_h, hold_pad, sh_h)}"
-        p_c = f"{xp_c} {y_pct(c_row, th_c, pad_c, sh_c)}"
-        p_st = f"{xp_st} {y_pct(st_row, th_st, 4, sh_st)}"
+        hx_cur = hold_row_x0s.get(h_row, hold_x0_default)
+        cx_cur = cel_row_x0s.get(c_row, cel_x0_default)
+        p_h = f"{x_pct(hx_cur, hold_w)} {y_pct(h_row, th_h, hold_pad, sh_h)}"
+        p_c = f"{x_pct(cx_cur, cel_w)} {y_pct(c_row, th_c, pad_c, sh_c)}"
+        p_st = f"0% {y_pct(st_row, th_st, 4, sh_st)}"
         return f"{p_cr},{p_h},{p_c},{p_st}"
 
     def act_hold_slots(act_k: int) -> list[tuple[float, float, int]]:
-        """Expand unsplit `h_row` hold slots over 3,600 ms using momentum-continuous `act_seqs`."""
+        """Expand unsplit `h_row` hold slots using momentum-continuous `act_seqs`."""
         seq = act_seqs.get(str(act_k)) or [[f"p{act_k}", 1]]
         master_hr = hold_rows.get(f"p{act_k}", act_k)
         entries: list[tuple[int, float]] = []
@@ -3243,8 +3290,8 @@ def build_identity_signature_svg(
                 slots.append((t_start, t_end, hr))
         return slots
 
-    hold_ms = float(strips.get("hold_ms", 2550))
-    trans_ms = float(strips.get("trans_ms", 450))
+    hold_ms = float(strips.get("hold_ms", 2600))
+    trans_ms = float(strips.get("trans_ms", 400))
     dt_ms = trans_ms / float(max(1, n_cels))
     act_ms = hold_ms + trans_ms             # 3,000 ms (180 ticks @ 60 Hz)
     cycle_ms = round(3 * act_ms)            # 9,000 ms (540 ticks @ 60 Hz)
@@ -3291,12 +3338,9 @@ def build_identity_signature_svg(
 
         for ci in range(n_cels):
             tc = t0 + hold_ms + ci * dt_ms
-            # Progressive full-card right-to-left stage wipe:
-            # ci=0: current stage; ci=1: wipe enters right stage (row 3+2*act_i); ci=2: wipe reaches divider (row 4+2*act_i);
-            # ci>=3: right stage settled on next act while left poster shutter sweeps across x=304->4 at 60fps!
             if ci == 0:
                 st_i = act_i
-            elif ci == 1 and n_cels >= 4:
+            elif ci == 1 and n_cels >= 3:
                 st_i = 3 + 2 * act_i
             elif ci == 2 and n_cels >= 4:
                 st_i = 4 + 2 * act_i
@@ -3329,143 +3373,124 @@ def build_identity_signature_svg(
             f"100%{{clip-path:polygon(-16% 0%,130% 0%,118% 100%,-28% 100%)}}"
         )
 
-    def compact_shutter_kf(f0: int, f1: int) -> str:
+    def compact_sweep_kf(f0: int, f1: int, x_start: int, x_end: int) -> str:
         tail = (
-            f"{pct_f(f1 + 1, total_ticks)}{{transform:translateX(-336px);opacity:0}}"
+            f"{pct_f(f1 + 1, total_ticks)}{{transform:translateX({x_end}px);opacity:0}}"
             if f1 + 1 < total_ticks
             else ""
         )
         return (
-            f"0%{{transform:translateX(44px);opacity:0}}"
-            f"{pct_f(f0 - 1, total_ticks)}{{transform:translateX(44px);opacity:0}}"
-            f"{pct_f(f0, total_ticks)}{{transform:translateX(18px);opacity:1;animation-timing-function:cubic-bezier(.16,1,.3,1)}}"
-            f"{pct_f(f1, total_ticks)}{{transform:translateX(-336px);opacity:1}}"
+            f"0%{{transform:translateX({x_start}px);opacity:0}}"
+            f"{pct_f(f0 - 1, total_ticks)}{{transform:translateX({x_start}px);opacity:0}}"
+            f"{pct_f(f0, total_ticks)}{{transform:translateX({x_start}px);opacity:1;animation-timing-function:cubic-bezier(.16,1,.3,1)}}"
+            f"{pct_f(f1, total_ticks)}{{transform:translateX({x_end}px);opacity:1}}"
             f"{tail}"
-            f"100%{{transform:translateX(-336px);opacity:0}}"
+            f"100%{{transform:translateX({x_end}px);opacity:0}}"
         )
 
-    def compact_scout_kf(f0: int, f1: int) -> str:
-        tail = (
-            f"{pct_f(f1 + 1, total_ticks)}{{transform:translateX(-348px);opacity:0}}"
-            if f1 + 1 < total_ticks
-            else ""
-        )
-        return (
-            f"0%{{transform:translateX(40px);opacity:0}}"
-            f"{pct_f(f0 - 1, total_ticks)}{{transform:translateX(40px);opacity:0}}"
-            f"{pct_f(f0, total_ticks)}{{transform:translateX(22px);opacity:1;animation-timing-function:cubic-bezier(.12,.96,.24,1)}}"
-            f"{pct_f(f1, total_ticks)}{{transform:translateX(-348px);opacity:1}}"
-            f"{tail}"
-            f"100%{{transform:translateX(-348px);opacity:0}}"
-        )
-
-    # Right stage wipe hits divider x=304..274 at t_base + 9 ticks (+150ms);
-    # Beat 1 scout laser slices ahead at lw_s - 3, Beat 2 stepped geometric shutter & wipe follow across left bay!
     tr_ticks = max(12, act_ticks - hold_ticks)
-    lw_off = min(tr_ticks - 6, round(tr_ticks * 0.34))
+    lw_off = min(tr_ticks - 6, round(tr_ticks * 0.25))
     lw1_s, lw1_e = t1_base + lw_off, t1_base + tr_ticks - 1
     lw2_s, lw2_e = t2_base + lw_off, t2_base + tr_ticks - 1
     lw3_s, lw3_e = t3_base + lw_off, total_ticks - 2
-    ld1_s, ld1_e = max(2, lw1_s - 3), max(4, lw1_e - 4)
-    ld2_s, ld2_e = max(2, lw2_s - 3), max(4, lw2_e - 4)
-    ld3_s, ld3_e = max(2, lw3_s - 3), max(4, lw3_e - 4)
 
-    scout_slash_def = (
-        f'<polygon points="304,36 308,36 278,168 274,168" fill="{theme.accent_alt}"/>'
-        f'<polygon points="313,46 323,46 317,74 307,74" fill="{theme.accent}"/>'
-        f'<polygon points="294,126 302,126 296,154 288,154" fill="{theme.accent_alt}"/>'
-    )
-    shutter_ribbon_def = (
-        f'<polygon points="304,36 322,36 308,98 290,98" fill="{theme.accent}"/>'
-        f'<polygon points="294,94 316,94 300,168 274,168" fill="{theme.accent}"/>'
-        f'<polygon points="322,36 331,36 301,168 292,168" fill="{theme.accent_alt}"/>'
-        f'<polygon points="334,62 343,62 331,116 322,116" fill="{c_alt}"/>'
+    esc_star_fg = (
+        f'<g class="sig-esc-star">'
+        f"{star4_poly(0, 0, 14.5, 4.2, theme.stage_light)}"
+        f"{star4_poly(0, 0, 9.5, 2.7, theme.accent)}"
+        f"</g>"
     )
     act_dur = round(act_ms)
 
-    id_top_css = f"""
-{theme_bg_css}
-    svg{{background-image:url("data:image/webp;base64,{strips['crys_b64']}"),url("data:image/webp;base64,{strips['holds_b64']}"),url("data:image/webp;base64,{strips['cels_b64']}"),var(--bg-st);background-repeat:no-repeat;background-size:{sz_cr},{sz_h},{sz_c},{sz_st};background-position:{pos_tuple(0, hold_rows.get("p1", 1), 0, 0)}}}
-    @keyframes sig_bg{{{"".join(kf_stops)}}}
-    @keyframes sigPlA{{0%{{transform:translate(0px,0px)}}46%{{transform:translate(-9px,-2px)}}100%{{transform:translate(0px,0px)}}}}
-    @keyframes sigPlB{{0%{{transform:translate(0px,0px)}}54%{{transform:translate(10px,2.5px)}}100%{{transform:translate(0px,0px)}}}}
-    @keyframes sigShA{{0%{{transform:translate(0px,0px);opacity:.20}}38%{{transform:translate(7px,-23px);opacity:.34}}74%{{transform:translate(-3px,11px);opacity:.17}}100%{{transform:translate(0px,0px);opacity:.20}}}}
-    @keyframes sigShB{{0%{{transform:translate(0px,0px);opacity:.29}}34%{{transform:translate(-5px,18px);opacity:.17}}70%{{transform:translate(6px,-21px);opacity:.34}}100%{{transform:translate(0px,0px);opacity:.29}}}}
-    @keyframes sigShX1{{0%{{transform:translate(0px,0px);opacity:.22}}48%{{transform:translate(8px,11px);opacity:.34}}100%{{transform:translate(0px,0px);opacity:.22}}}}
-    @keyframes sigShX2{{0%{{transform:translate(0px,0px);opacity:.28}}52%{{transform:translate(8px,-11px);opacity:.17}}100%{{transform:translate(0px,0px);opacity:.28}}}}
-    @keyframes sigRotA{{0%{{transform:rotate(0deg) scale(1)}}34%{{transform:rotate(52deg) scale(1.18)}}52%{{transform:rotate(44deg) scale(.93)}}86%{{transform:rotate(94deg) scale(1.06)}}100%{{transform:rotate(90deg) scale(1)}}}}
-    @keyframes sigRotB{{0%{{transform:rotate(0deg) scale(.86);opacity:.72}}46%{{transform:rotate(-54deg) scale(1.26);opacity:1}}100%{{transform:rotate(-90deg) scale(.86);opacity:.72}}}}
-    @keyframes sigRetIn{{0%{{transform:rotate(-45deg) scale(.84)}}28%{{transform:rotate(6deg) scale(1.12)}}44%{{transform:rotate(0deg) scale(1)}}76%{{transform:rotate(0deg) scale(1.04)}}100%{{transform:rotate(45deg) scale(.84)}}}}
-    @keyframes sigRetCal{{0%{{transform:scale(1.22);opacity:.40}}32%{{transform:scale(.88);opacity:.90}}50%{{transform:scale(.95);opacity:.74}}100%{{transform:scale(1.22);opacity:.40}}}}
-    @keyframes sigRetRng{{0%{{transform:rotate(0deg) scale(.92);opacity:.22}}50%{{transform:rotate(-45deg) scale(1.08);opacity:.48}}100%{{transform:rotate(-90deg) scale(.92);opacity:.22}}}}
-    @keyframes sigWipe2{{{compact_wipe_kf(lw1_s, lw1_e)}}}
-    @keyframes sigWipe3{{{compact_wipe_kf(lw2_s, lw2_e)}}}
-    @keyframes sigWipe1{{{compact_wipe_kf(lw3_s, lw3_e)}}}
-    @keyframes sigLead2{{{compact_scout_kf(ld1_s, ld1_e)}}}
-    @keyframes sigLead3{{{compact_scout_kf(ld2_s, ld2_e)}}}
-    @keyframes sigLead1{{{compact_scout_kf(ld3_s, ld3_e)}}}
-    @keyframes sigShut2{{{compact_shutter_kf(lw1_s, lw1_e)}}}
-    @keyframes sigShut3{{{compact_shutter_kf(lw2_s, lw2_e)}}}
-    @keyframes sigShut1{{{compact_shutter_kf(lw3_s, lw3_e)}}}
-    .sig-bg2,.sig-bg3,.sig-bg1top{{transform-box:fill-box;clip-path:polygon(118% 0%,130% 0%,118% 100%,106% 100%)}}
-    .sig-ld2,.sig-ld3,.sig-ld1{{opacity:0;transform:translateX(40px)}}
-    .sig-sh2,.sig-sh3,.sig-sh1{{opacity:0;transform:translateX(44px)}}"""
+    # Reactive Nameplate Dodge + Act III->I Landing Shockwave Hop (`sigDodge`) & 1->2 Fleeing Star (`sigStarEsc`)
+    dodge_kf = (
+        "0%{transform:translate(0,0);opacity:1}"
+        "28.0%{transform:translate(0,0);opacity:1;animation-timing-function:cubic-bezier(.4,0,1,1)}"
+        "29.4%{transform:translate(-26px,0);opacity:0}"
+        "31.9%{transform:translate(294px,0);opacity:0;animation-timing-function:cubic-bezier(.22,1.28,.36,1)}"
+        "33.8%{transform:translate(266px,0);opacity:1}"
+        "61.4%{transform:translate(266px,0);opacity:1;animation-timing-function:cubic-bezier(.4,0,1,1)}"
+        "62.8%{transform:translate(292px,0);opacity:0}"
+        "64.8%{transform:translate(-32px,0);opacity:0;animation-timing-function:cubic-bezier(.22,1.28,.36,1)}"
+        "66.8%{transform:translate(-10px,0);opacity:1}"
+        "98.5%{transform:translate(-10px,0);opacity:1;animation-timing-function:ease-out}"
+        "99.1%{transform:translate(0,-4.2px);opacity:1;animation-timing-function:ease-in-out}"
+        "99.6%{transform:translate(0,1.4px);opacity:1}"
+        "100%{transform:translate(0,0);opacity:1}"
+    )
+    star_esc_kf = (
+        "0%{transform:translate(332px,96px) scale(0) rotate(0deg);opacity:0}"
+        "26.8%{transform:translate(332px,96px) scale(0) rotate(0deg);opacity:0;animation-timing-function:cubic-bezier(.2,1.4,.4,1)}"
+        "27.9%{transform:translate(322px,90px) scale(1.06) rotate(35deg);opacity:1}"
+        "29.1%{transform:translate(272px,70px) scale(1.16) rotate(105deg);opacity:1}"
+        "30.5%{transform:translate(184px,44px) scale(1.22) rotate(195deg);opacity:1}"
+        "32.0%{transform:translate(228px,46px) scale(1.08) rotate(265deg);opacity:1}"
+        "33.3%{transform:translate(252px,52px) scale(.35) rotate(320deg);opacity:0}"
+        "100%{transform:translate(252px,52px) scale(0) rotate(320deg);opacity:0}"
+    )
 
-    id_boot_css = f"""
-    svg{{animation:sig_bg {cycle_ms}ms steps(1,end) 0ms infinite}}
-    .sig-pl-a{{animation:sigPlA {act_dur}ms ease-in-out 0ms infinite}}
-    .sig-pl-b{{animation:sigPlB {act_dur}ms ease-in-out 0ms infinite}}
-    .sig-bm-a{{animation:sigShA {act_dur}ms ease-in-out 0ms infinite}}
-    .sig-bm-b{{animation:sigShB {act_dur}ms ease-in-out 0ms infinite}}
-    .sig-bm-x1{{animation:sigShX1 {act_dur}ms ease-in-out 0ms infinite}}
-    .sig-bm-x2{{animation:sigShX2 {act_dur}ms ease-in-out 0ms infinite}}
-    .sig-st-a{{animation:sigRotA {act_dur}ms cubic-bezier(.34,1.24,.54,1) 0ms infinite}}
-    .sig-st-b{{animation:sigRotB {act_dur}ms ease-in-out 0ms infinite}}
-    .sig-ret-in{{animation:sigRetIn {act_dur}ms cubic-bezier(.26,1.18,.48,1) 0ms infinite}}
-    .sig-ret-cal{{animation:sigRetCal {act_dur}ms ease-in-out 0ms infinite}}
-    .sig-ret-rng{{animation:sigRetRng {act_dur}ms linear 0ms infinite}}
-    .sig-bg2{{animation:sigWipe2 {cycle_ms}ms linear 0ms infinite}}
-    .sig-bg3{{animation:sigWipe3 {cycle_ms}ms linear 0ms infinite}}
-    .sig-bg1top{{animation:sigWipe1 {cycle_ms}ms linear 0ms infinite}}
-    .sig-ld2{{animation:sigLead2 {cycle_ms}ms linear 0ms infinite}}
-    .sig-ld3{{animation:sigLead3 {cycle_ms}ms linear 0ms infinite}}
-    .sig-ld1{{animation:sigLead1 {cycle_ms}ms linear 0ms infinite}}
-    .sig-sh2{{animation:sigShut2 {cycle_ms}ms linear 0ms infinite}}
-    .sig-sh3{{animation:sigShut3 {cycle_ms}ms linear 0ms infinite}}
-    .sig-sh1{{animation:sigShut1 {cycle_ms}ms linear 0ms infinite}}
-    @media (prefers-reduced-motion:reduce){{
-      svg,.sig-pl-a,.sig-pl-b,.sig-bm-a,.sig-bm-b,.sig-bm-x1,.sig-bm-x2,.sig-st-a,.sig-st-b,.sig-ret-in,.sig-ret-cal,.sig-ret-rng{{animation:none!important}}
-      .sig-bg2,.sig-bg3,.sig-bg1top,.sig-ld2,.sig-ld3,.sig-ld1,.sig-sh2,.sig-sh3,.sig-sh1{{display:none!important}}
-    }}"""
+    id_top_css = (
+        f"{theme_bg_css}\n"
+        f'svg{{background-image:url("data:image/webp;base64,{strips["crys_b64"]}"),url("data:image/webp;base64,{strips["holds_b64"]}"),url("data:image/webp;base64,{strips["cels_b64"]}"),var(--bg-st);background-repeat:no-repeat;background-size:{sz_cr},{sz_h},{sz_c},{sz_st};background-position:{pos_tuple(0, hold_rows.get("p1", 1), 0, 0)}}}\n'
+        f'@keyframes sig_bg{{{"".join(kf_stops)}}}\n'
+        f"@keyframes sigDodge{{{dodge_kf}}}\n"
+        f"@keyframes sigStarEsc{{{star_esc_kf}}}\n"
+        "@keyframes sigPlA{0%{transform:translate(0,0)}46%{transform:translate(-9px,-2px)}100%{transform:translate(0,0)}}\n"
+        "@keyframes sigPlB{0%{transform:translate(0,0)}54%{transform:translate(10px,2.5px)}100%{transform:translate(0,0)}}\n"
+        "@keyframes sigShA{0%{transform:translate(0,0);opacity:.2}38%{transform:translate(7px,-23px);opacity:.34}74%{transform:translate(-3px,11px);opacity:.17}100%{transform:translate(0,0);opacity:.2}}\n"
+        "@keyframes sigShB{0%{transform:translate(0,0);opacity:.29}34%{transform:translate(-5px,18px);opacity:.17}70%{transform:translate(6px,-21px);opacity:.34}100%{transform:translate(0,0);opacity:.29}}\n"
+        "@keyframes sigShX1{0%{transform:translate(0,0);opacity:.22}48%{transform:translate(8px,11px);opacity:.34}100%{transform:translate(0,0);opacity:.22}}\n"
+        "@keyframes sigShX2{0%{transform:translate(0,0);opacity:.28}52%{transform:translate(8px,-11px);opacity:.17}100%{transform:translate(0,0);opacity:.28}}\n"
+        "@keyframes sigRotA{0%{transform:rotate(0deg) scale(1)}34%{transform:rotate(52deg) scale(1.18)}52%{transform:rotate(44deg) scale(.93)}86%{transform:rotate(94deg) scale(1.06)}100%{transform:rotate(90deg) scale(1)}}\n"
+        "@keyframes sigRotB{0%{transform:rotate(0deg) scale(.86);opacity:.72}46%{transform:rotate(-54deg) scale(1.26);opacity:1}100%{transform:rotate(-90deg) scale(.86);opacity:.72}}\n"
+        "@keyframes sigRetIn{0%{transform:rotate(-45deg) scale(.84)}28%{transform:rotate(6deg) scale(1.12)}44%{transform:rotate(0deg) scale(1)}76%{transform:rotate(0deg) scale(1.04)}100%{transform:rotate(45deg) scale(.84)}}\n"
+        "@keyframes sigRetCal{0%{transform:scale(1.22);opacity:.4}32%{transform:scale(.88);opacity:.9}50%{transform:scale(.95);opacity:.74}100%{transform:scale(1.22);opacity:.4}}\n"
+        "@keyframes sigRetRng{0%{transform:rotate(0deg) scale(.92);opacity:.22}50%{transform:rotate(-45deg) scale(1.08);opacity:.48}100%{transform:rotate(-90deg) scale(.92);opacity:.22}}\n"
+        f"@keyframes sigWipe2{{{compact_wipe_kf(lw1_s, lw1_e)}}}\n"
+        f"@keyframes sigWipe3{{{compact_wipe_kf(lw2_s, lw2_e)}}}\n"
+        f"@keyframes sigWipe1{{{compact_wipe_kf(lw3_s, lw3_e)}}}\n"
+        ".sig-id-bay{transform:translate(0,0)}"
+        ".sig-esc-star{opacity:0;transform:translate(332px,96px) scale(0)}"
+        ".sig-bg2,.sig-bg3,.sig-bg1top{transform-box:fill-box;clip-path:polygon(118% 0%,130% 0%,118% 100%,106% 100%)}"
+    )
+
+    id_boot_css = (
+        f"svg{{animation:sig_bg {cycle_ms}ms steps(1,end) 0ms infinite}}"
+        f".sig-id-bay{{animation:sigDodge {cycle_ms}ms linear 0ms infinite}}"
+        f".sig-esc-star{{animation:sigStarEsc {cycle_ms}ms linear 0ms infinite}}"
+        f".sig-pl-a{{animation:sigPlA {act_dur}ms ease-in-out 0ms infinite}}"
+        f".sig-pl-b{{animation:sigPlB {act_dur}ms ease-in-out 0ms infinite}}"
+        f".sig-bm-a{{animation:sigShA {act_dur}ms ease-in-out 0ms infinite}}"
+        f".sig-bm-b{{animation:sigShB {act_dur}ms ease-in-out 0ms infinite}}"
+        f".sig-bm-x1{{animation:sigShX1 {act_dur}ms ease-in-out 0ms infinite}}"
+        f".sig-bm-x2{{animation:sigShX2 {act_dur}ms ease-in-out 0ms infinite}}"
+        f".sig-st-a{{animation:sigRotA {act_dur}ms cubic-bezier(.34,1.24,.54,1) 0ms infinite}}"
+        f".sig-st-b{{animation:sigRotB {act_dur}ms ease-in-out 0ms infinite}}"
+        f".sig-ret-in{{animation:sigRetIn {act_dur}ms cubic-bezier(.26,1.18,.48,1) 0ms infinite}}"
+        f".sig-ret-cal{{animation:sigRetCal {act_dur}ms ease-in-out 0ms infinite}}"
+        f".sig-ret-rng{{animation:sigRetRng {act_dur}ms linear 0ms infinite}}"
+        f".sig-bg2{{animation:sigWipe2 {cycle_ms}ms linear 0ms infinite}}"
+        f".sig-bg3{{animation:sigWipe3 {cycle_ms}ms linear 0ms infinite}}"
+        f".sig-bg1top{{animation:sigWipe1 {cycle_ms}ms linear 0ms infinite}}"
+        "@media (prefers-reduced-motion:reduce){"
+        "svg,.sig-id-bay,.sig-pl-a,.sig-pl-b,.sig-bm-a,.sig-bm-b,.sig-bm-x1,.sig-bm-x2,.sig-st-a,.sig-st-b,.sig-ret-in,.sig-ret-cal,.sig-ret-rng{animation:none!important;transform:none!important;opacity:1!important}"
+        ".sig-esc-star,.sig-bg2,.sig-bg3,.sig-bg1top{display:none!important}"
+        "}"
+    )
 
     # Zero <image>, <title>, or <desc> tags: 100% pure Discourse UploadCreator::ALLOWED_SVG_ELEMENTS!
-    id_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w_i} 174" width="{svg_w_i}" height="174" role="img" aria-label="{safe_owner} // GitHub Identity Signature">
-  <style>{id_top_css}
-  </style>
-  <defs>
-    <clipPath id="sigLeftClip"><polygon points="4,36 304,36 274,168 4,168"/></clipPath>
-    <g id="sigLbg1Def">{lbg_s1}</g>
-    <g id="sigLeadDef">{scout_slash_def}</g>
-    <g id="sigShutDef">{shutter_ribbon_def}</g>
-    {glyph_defs_joined}
-  </defs>
-  <g clip-path="url(#sigLeftClip)">
-    <g class="sig-lbg1"><use href="#sigLbg1Def"/></g>
-    <g class="sig-bg2">{lbg_s2}</g>
-    <g class="sig-ld2"><use href="#sigLeadDef"/></g>
-    <g class="sig-sh2"><use href="#sigShutDef"/></g>
-    <g class="sig-bg3">{lbg_s3}</g>
-    <g class="sig-ld3"><use href="#sigLeadDef"/></g>
-    <g class="sig-sh3"><use href="#sigShutDef"/></g>
-    <g class="sig-bg1top"><use href="#sigLbg1Def"/></g>
-    <g class="sig-ld1"><use href="#sigLeadDef"/></g>
-    <g class="sig-sh1"><use href="#sigShutDef"/></g>
-  </g>
-  {poster_identity_fg}
-  <style>{id_boot_css}
-  </style>
-</svg>
-"""
+    id_svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w_i} 174" width="{svg_w_i}" height="174" role="img" aria-label="{safe_owner} // GitHub Identity Signature">'
+        f"<style>{id_top_css}</style>"
+        f'<defs><clipPath id="sigCardClip"><rect x="18" y="36" width="538" height="132" rx="3"/></clipPath>'
+        f'<clipPath id="sigBayClip"><rect x="18" y="36" width="268" height="132"/></clipPath>'
+        f'<g id="sigLbg1Def">{lbg_s1}</g>'
+        f"{glyph_defs_joined}</defs>"
+        f'<g clip-path="url(#sigCardClip)"><g class="sig-id-bay"><g clip-path="url(#sigBayClip)">'
+        f'<g class="sig-lbg1"><use href="#sigLbg1Def"/></g><g class="sig-bg2">{lbg_s2}</g><g class="sig-bg3">{lbg_s3}</g><g class="sig-bg1top"><use href="#sigLbg1Def"/></g>'
+        f"</g>{poster_identity_fg}</g></g>"
+        f"{esc_star_fg}<style>{id_boot_css}</style></svg>\n"
+    )
     ET.fromstring(id_svg)
     return id_svg
 
