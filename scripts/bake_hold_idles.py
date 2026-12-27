@@ -52,16 +52,16 @@ CHAR_IDLE_CHOREO: dict[str, dict[str, object]] = {
             ],
         },
         # 100% Unsplit full-width (`360 x 174` on compact `626 x 174` card) <= 200 KB `signature-lite.svg` 9-tile spec
-        # (2 smooth bidirectional pendulum waves over 2,550 ms hold + 5-cel 450 ms transition = 3,000 ms/act, 9,000 ms cycle!):
+        # (2 smooth bidirectional pendulum waves over 2,600 ms hold + 4-cel 400 ms 0.90x Retina mid-action transition = 3,000 ms/act, 9,000 ms cycle!):
         "id_unsplit_spec": {
-            "hold_ms": 2550,
-            "trans_ms": 450,
-            "ret_hold": 1.05,
-            "hold_q": 58,
-            "hold_alpha_q": 73,
-            "ret_cel": 0.60,
-            "cel_q": 40,
-            "cel_alpha_q": 52,
+            "hold_ms": 2600,
+            "trans_ms": 400,
+            "ret_hold": 0.95,
+            "hold_q": 52,
+            "hold_alpha_q": 68,
+            "ret_cel": 0.89,
+            "cel_q": 54,
+            "cel_alpha_q": 70,
             "frames": ["p1_i0", "p1_i1", "p2_i0", "p2_i2", "p3_i0", "p3_i2"],
             "sequences": {
                 "1": [

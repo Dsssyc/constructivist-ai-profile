@@ -12,6 +12,7 @@ import base64
 import json
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 import cv2  # type: ignore
@@ -37,14 +38,14 @@ ID_DIV_TOP_X = 304.0
 ID_DIV_BOT_X = 274.0
 ID_HOLD_X0 = 266.0
 ID_HOLD_W = 360.0   # x = 266..626
-ID_CEL_X0 = 272.0
-ID_CEL_W = 342.0    # x = 272..614 (keeps takeoff/landing hair & tail tips uncut!)
+ID_CEL_X0 = 284.0
+ID_CEL_W = 342.0    # x = 284..626 (right-aligned so xp_c="100%" and flowing hair tips out to x=626 stay uncut!)
 ID_CRYS_X0 = 502.0
-ID_CRYS_W = 80.0    # x = 502..582
+ID_CRYS_W = 124.0   # x = 502..626 (right-aligned so xp_cr="100%")
 
-# Evenly spaced mini-cel counts (mapped across whatever curated cel count `N` each act provides)
+# Mini-cel counts (SIG_CEL_COUNT spans full transition; ID_CEL_COUNT samples pure interior mid-action poses)
 SIG_CEL_COUNT = 8
-ID_CEL_COUNT = 5
+ID_CEL_COUNT = 4
 ID_RET_STATIC = 1.46
 
 
@@ -54,6 +55,15 @@ def _sample_cel_indices(n_total: int, n_pick: int) -> list[int]:
     if n_pick <= 1 or n_total == 1:
         return [0]
     return [round(j * (n_total - 1) / float(n_pick - 1)) for j in range(n_pick)]
+
+
+def _sample_interior_cel_indices(n_total: int, n_pick: int) -> list[int]:
+    """Sample interior mid-action transition poses, excluding near-stationary endpoint duplicates (0 and N-1)."""
+    if n_total <= 0:
+        raise ValueError("Cannot sample transition cels from an empty act")
+    if n_total <= n_pick:
+        return list(range(n_total))
+    return [round((j + 1) * (n_total - 1) / float(n_pick + 1)) for j in range(n_pick)]
 
 # Per-character signature hold placements:
 # - `sig_holds`: 680x180 daily telemetry signature (card x=1.5..672, y=18..178.5)
@@ -73,18 +83,36 @@ CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
             2: (282.0, -9.5, 0.224),  # Reaching hand pops 27px above y=36; crystal hovers in mid-air at x=520..572 past card x=502!
             3: (276.0, -4.0, 0.242),  # V-sign pops 27px above y=36; curled fluffy tail swings uncut out to x=611.2 (109px past card x=502)!
         },
+        "id_cel_picks": {
+            1: (3, 7, 12, 16),   # Star-hunt crouch gaze -> airborne cat pounce -> look-up chase -> upward star catch
+            2: (2, 6, 12, 16),   # 3/4 spin takeoff -> back-turn spin -> front landing bounce -> V-sign rebound
+            3: (4, 8, 13, 19),   # Focused wind-up -> airborne back leap -> front aerial descent -> upward claw-open
+        },
     }
 }
 
 
 def _head_center_and_top(rgba: np.ndarray, bx: float, by: float, sc: float) -> tuple[float, float, float]:
-    """Measure upper-head/shoulder (cx, cy) and highest visible pixel in 1040x430 banner coords."""
+    """Measure face/upper-head (cx, cy) and highest visible pixel in 1040x430 banner coords.
+
+    Prioritizes upper warm skin/eye pixels so thrown-up hair plumes during crouch landings
+    never trick Follow-Cam into pushing the character's face off the bottom of the signature card.
+    """
     a = rgba[:, :, 3].astype(np.float32) / 255.0
     ys, xs = np.where(a > 0.15)
     if len(xs) == 0:
         return 520.0, 110.0, 10.0
     top_y = by + float(ys.min()) * sc
     h = float(ys.max() - ys.min())
+    r, g, b = rgba[:, :, 0].astype(np.float32), rgba[:, :, 1].astype(np.float32), rgba[:, :, 2].astype(np.float32)
+    y_lim = float(ys.min()) + 0.65 * h
+    warm_face = (a > 0.65) & (r > 185.0) & (g > 135.0) & (r > b + 18.0) & (np.arange(rgba.shape[0])[:, None] <= y_lim)
+    fys, fxs = np.where(warm_face)
+    if len(fxs) >= 120:
+        keep = fys <= np.percentile(fys, 60)
+        cx = bx + float(np.median(fxs[keep])) * sc
+        cy = by + float(np.median(fys[keep])) * sc
+        return cx, cy, top_y
     y_cut = float(ys.min()) + 0.36 * h
     mask = (a > 0.25) & (np.arange(a.shape[0])[:, None] <= y_cut)
     mys, mxs = np.where(mask)
@@ -422,6 +450,7 @@ def bake_character_signature_cels(
         idles_dir=idles_dir,
         cels_2x_cache=cels_2x_cache,
         idles_2x_cache=idles_2x_cache,
+        id_cel_picks=spec.get("id_cel_picks"),  # type: ignore[arg-type]
     )
     strips_json_p = out_dir / "id_strips.json"
     strips_json_p.write_text(json.dumps(id_strips, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -524,6 +553,32 @@ def _warp_id_sub_tile(
     return Image.fromarray(_pm_to_rgba_uint8(warped), "RGBA")
 
 
+def _face_spotlight_sharpen(pil_im: Image.Image, face_amount: float = 0.26, body_amount: float = 0.0) -> Image.Image:
+    """Crisp flat-cel facial facets (eyes, hairpin, collar) after INTER_AREA downsample without outer halo or hair DCT bloat."""
+    if face_amount <= 0.0 and body_amount <= 0.0:
+        return pil_im
+    arr = np.array(pil_im).astype(np.float32)
+    rgb, a = arr[:, :, :3], arr[:, :, 3]
+    interior = cv2.erode((a >= 235).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1).astype(np.float32)
+    interior = cv2.GaussianBlur(interior, (3, 3), 0.6)
+    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    ys, xs = np.where((a > 180) & (r > 185.0) & (g > 135.0) & (r > b + 18.0))
+    h, w = a.shape
+    if len(xs) >= 20:
+        keep = ys <= np.percentile(ys, 65)
+        fcx, fcy = float(np.median(xs[keep])), float(np.median(ys[keep]))
+        yy, xx = np.ogrid[:h, :w]
+        spot = np.exp(-0.5 * (((xx - fcx) / (0.22 * w)) ** 2 + ((yy - fcy) / (0.34 * h)) ** 2)).astype(np.float32)
+    else:
+        spot = np.full((h, w), 0.20, dtype=np.float32)
+    amt = (body_amount + (face_amount - body_amount) * spot) * interior
+    blur = cv2.GaussianBlur(rgb, (0, 0), 0.72)
+    sharp = np.clip(rgb + amt[:, :, None] * (rgb - blur), 0.0, 255.0)
+    out = np.concatenate([np.round(sharp), np.round(a[:, :, None])], axis=2).astype(np.uint8)
+    out[out[:, :, 3] == 0, :3] = 0
+    return Image.fromarray(out, "RGBA")
+
+
 def _encode_1col_webp_strip(
     tiles: list[Image.Image], pad_px: int, q: int, alpha_q: int, td: Path, name: str, include_blank0: bool = True
 ) -> tuple[str, int, int]:
@@ -546,6 +601,13 @@ def _encode_1col_webp_strip(
             str(q),
             "-alpha_q",
             str(alpha_q),
+            "-sns",
+            "85",
+            "-f",
+            "25",
+            "-af",
+            "-pass",
+            "10",
             "-sharp_yuv",
             "-m",
             "6",
@@ -570,16 +632,17 @@ def _bake_identity_webp_strips(
     idles_dir: Path | None = None,
     cels_2x_cache: Path | None = None,
     idles_2x_cache: Path | None = None,
+    id_cel_picks: dict[int, Sequence[int]] | None = None,
 ) -> dict[str, object]:
-    """Bake 100% unsplit full-width (`360 x 174`) hold+idle vertical WebP strip (`holds_b64`, zero vertical seam!) + 12 2-koma cels."""
+    """Bake 100% unsplit full-width (`360 x 174`) hold+idle vertical WebP strip (`holds_b64`, zero vertical seam!) + 12 crisp 0.90x 2-koma cels."""
     raw_spec = (idles_meta or {}).get("id_unsplit_spec")
     m_spec = raw_spec if isinstance(raw_spec, dict) else {
-        "ret_hold": 1.24,
-        "hold_q": 72,
-        "hold_alpha_q": 82,
-        "ret_cel": 0.66,
-        "cel_q": 45,
-        "cel_alpha_q": 56,
+        "ret_hold": 1.15,
+        "hold_q": 68,
+        "hold_alpha_q": 80,
+        "ret_cel": 0.90,
+        "cel_q": 55,
+        "cel_alpha_q": 71,
         "frames": [],
         "sequences": {"1": [["p1", 1]], "2": [["p2", 1]], "3": [["p3", 1]]},
     }
@@ -590,6 +653,7 @@ def _bake_identity_webp_strips(
     cel_q_u = int(m_spec["cel_q"])
     cel_aq_u = int(m_spec["cel_alpha_q"])
     ret_static = ID_RET_STATIC
+    ret_crys = 1.15
     pad_h = 3
     pad_c = 2
 
@@ -609,7 +673,10 @@ def _bake_identity_webp_strips(
     hold_rows: dict[str, int] = {}
     for k, src_m in ((1, p1), (2, p2), (3, p3)):
         hold_tiles.append(
-            _warp_id_sub_tile(src_m, b_tx[k], b_ty, b_sc, *t_id_holds[k], ID_HOLD_X0, ID_HOLD_W, ret_hold, clip_left_of_divider=True)
+            _face_spotlight_sharpen(
+                _warp_id_sub_tile(src_m, b_tx[k], b_ty, b_sc, *t_id_holds[k], ID_HOLD_X0, ID_HOLD_W, ret_hold, clip_left_of_divider=True),
+                face_amount=0.14,
+            )
         )
         hold_rows[f"p{k}"] = len(hold_tiles)
 
@@ -622,8 +689,11 @@ def _bake_identity_webp_strips(
             p2x_i = (idles_2x_cache / IDLE_2X_FILENAMES.get(ik, f"{ik}.png")) if idles_2x_cache is not None else None
             rgba_i, bx_f, by_f, sc_i = _load_frame_preferring_2x_png(idles_dir / f"{ik}.webp", idle_boxes[ik], p2x_i)
             hold_tiles.append(
-                _warp_id_sub_tile(
-                    rgba_i, bx_f, by_f, sc_i, *t_id_holds[k_act], ID_HOLD_X0, ID_HOLD_W, ret_hold, clip_left_of_divider=True
+                _face_spotlight_sharpen(
+                    _warp_id_sub_tile(
+                        rgba_i, bx_f, by_f, sc_i, *t_id_holds[k_act], ID_HOLD_X0, ID_HOLD_W, ret_hold, clip_left_of_divider=True
+                    ),
+                    face_amount=0.14,
                 )
             )
             hold_rows[ik] = len(hold_tiles)
@@ -641,7 +711,7 @@ def _bake_identity_webp_strips(
                 cleaned.append([fk if fk in hold_rows else base_key, w])
         act_seqs[str(k)] = cleaned or [[base_key, 1]]
 
-    crys_tile = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *t_id_holds[2], ID_CRYS_X0, ID_CRYS_W, ret_static)
+    crys_tile = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *t_id_holds[2], ID_CRYS_X0, ID_CRYS_W, ret_crys)
     static_hold_tiles = [
         _warp_id_sub_tile(p1, b_tx[1], b_ty, b_sc, *t_id_holds[1], ID_HOLD_X0, ID_HOLD_W, ret_static, clip_left_of_divider=True),
         _warp_id_sub_tile(p2, b_tx[2], b_ty, b_sc, *t_id_holds[2], ID_HOLD_X0, ID_HOLD_W, ret_static, clip_left_of_divider=True),
@@ -691,7 +761,7 @@ def _bake_identity_webp_strips(
             su = u * u * (3.0 - 2.0 * u)
             mi = m0 + (m1 - m0) * su
             tx_track = (hs0 + (hs1 - hs0) * su) - mi * sm_cxs[i]
-            ty_track = 0.25 * (ty0 + (ty1 - ty0) * su) + 0.75 * ((hys0 + (hys1 - hys0) * su) - mi * sm_cys[i])
+            ty_track = 0.20 * (ty0 + (ty1 - ty0) * su) + 0.80 * ((hys0 + (hys1 - hys0) * su) - mi * sm_cys[i])
             w0, w1 = (1.0 - u) ** 4, u ** 4
             txi = w0 * tx0 + w1 * tx1 + (1.0 - w0 - w1) * tx_track
             tyi_raw = w0 * ty0 + w1 * ty1 + (1.0 - w0 - w1) * ty_track
@@ -707,21 +777,29 @@ def _bake_identity_webp_strips(
             for i in range(n_v)
         ]
 
-        for src_idx in _sample_cel_indices(n_v, ID_CEL_COUNT):
+        chosen_indices = (
+            [int(x) for x in id_cel_picks[v_idx]]
+            if (id_cel_picks and v_idx in id_cel_picks and len(id_cel_picks[v_idx]) == ID_CEL_COUNT and max(id_cel_picks[v_idx]) < n_v)
+            else _sample_interior_cel_indices(n_v, ID_CEL_COUNT)
+        )
+        for src_idx in chosen_indices:
             bx_i, by_i, sc_i = cels_box[src_idx]
             cel_tiles.append(
-                _warp_id_sub_tile(
-                    cels_rgba[src_idx],
-                    bx_i,
-                    by_i,
-                    sc_i,
-                    ms[src_idx],
-                    txs[src_idx],
-                    sm_tys[src_idx],
-                    ID_CEL_X0,
-                    ID_CEL_W,
-                    ret_cel,
-                    clip_left_of_divider=True,
+                _face_spotlight_sharpen(
+                    _warp_id_sub_tile(
+                        cels_rgba[src_idx],
+                        bx_i,
+                        by_i,
+                        sc_i,
+                        ms[src_idx],
+                        txs[src_idx],
+                        sm_tys[src_idx],
+                        ID_CEL_X0,
+                        ID_CEL_W,
+                        ret_cel,
+                        clip_left_of_divider=True,
+                    ),
+                    face_amount=0.26,
                 )
             )
 
@@ -730,7 +808,7 @@ def _bake_identity_webp_strips(
         holds_b64, th_h, sh_h = _encode_1col_webp_strip(
             hold_tiles, pad_h, q=hold_q_u, alpha_q=hold_aq_u, td=td, name="holds", include_blank0=True
         )
-        crys_b64, th_cr, sh_cr = _encode_1col_webp_strip([crys_tile], pad_h, q=88, alpha_q=92, td=td, name="crys")
+        crys_b64, th_cr, sh_cr = _encode_1col_webp_strip([crys_tile], pad_h, q=76, alpha_q=84, td=td, name="crys")
         cels_b64, th_c, sh_c = _encode_1col_webp_strip(cel_tiles, pad_c, q=cel_q_u, alpha_q=cel_aq_u, td=td, name="cels")
         static_b64s: dict[str, str] = {}
         for idx_s, sim in enumerate(static_hold_ims, start=1):
@@ -740,8 +818,8 @@ def _bake_identity_webp_strips(
     return {
         "svg_w": ID_SVG_W,
         "svg_h": ID_SVG_H,
-        "hold_ms": int(m_spec.get("hold_ms", 2550)),
-        "trans_ms": int(m_spec.get("trans_ms", 450)),
+        "hold_ms": int(m_spec.get("hold_ms", 2600)),
+        "trans_ms": int(m_spec.get("trans_ms", 400)),
         "hold_x0": ID_HOLD_X0,
         "hold_w": ID_HOLD_W,
         "hold_ret": ret_hold,
@@ -754,7 +832,7 @@ def _bake_identity_webp_strips(
         "crys_x0": ID_CRYS_X0,
         "crys_w": ID_CRYS_W,
         "crys_pad": pad_h,
-        "crys_ret": ret_static,
+        "crys_ret": ret_crys,
         "crys_th": th_cr,
         "crys_sh": sh_cr,
         "crys_b64": crys_b64,

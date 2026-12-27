@@ -465,9 +465,10 @@ class GlyphEngine:
                 d = g["d"]
                 if d:
                     ch_key = ch if ch in (fd if fk_used == font_key else fb) else (ch.upper() if ch.upper() in fd else "·")
-                    gid = f"ig_{fk_used[0]}_{ord(ch_key):x}"
+                    d_dec = 0 if size_px <= 16.0 else 1
+                    gid = f"ig_{fk_used[0]}_{ord(ch_key):x}" if d_dec == 1 else f"ig_{fk_used[0]}0_{ord(ch_key):x}"
                     if gid not in glyph_defs:
-                        glyph_defs[gid] = f'<path id="{gid}" d="{_round_svg_d(d, 1)}"/>'
+                        glyph_defs[gid] = f'<path id="{gid}" d="{_round_svg_d(d, d_dec)}"/>'
                     placements.append((gid, x_cur))
                     bx0, _, bx1, _ = g["b"]
                     minx = min(minx, bx0 + x_cur)
@@ -2939,32 +2940,33 @@ def _encode_id_stage_svg_strip(
 
     if include_wipe_rows:
         # Rows 3..8: 2 progressive right-to-left diagonal wipe frames per transition (x_lead = 434, then x_lead = 338)
+        defs_xml.extend(
+            [
+                '<clipPath id="cwA"><polygon points="434,36 510,36 510,168 404,168"/></clipPath>',
+                '<clipPath id="cwB"><polygon points="338,36 510,36 510,168 308,168"/></clipPath>',
+                f'<g id="swA"><polygon points="418,36 436,36 406,168 388,168" fill="{theme.accent}"/><polygon points="436,36 444,36 414,168 406,168" fill="{theme.accent_alt}"/></g>',
+                f'<g id="swB"><polygon points="322,36 340,36 310,168 292,168" fill="{theme.accent}"/><polygon points="340,36 348,36 318,168 310,168" fill="{theme.accent_alt}"/></g>',
+            ]
+        )
         next_idx = len(acts)
         for tr_i in (0, 1, 2):
             nxt_i = (tr_i + 1) % 3
-            for x_top in (434, 338):
-                x_bot = x_top - 30
-                cid = f"cw{next_idx}"
-                defs_xml.append(
-                    f'<clipPath id="{cid}"><polygon points="{x_top},36 510,36 510,168 {x_bot},168"/></clipPath>'
-                )
-                shutter = (
-                    f'<polygon points="{x_top - 16},36 {x_top + 2},36 {x_bot + 2},168 {x_bot - 16},168" fill="{theme.accent}"/>'
-                    f'<polygon points="{x_top + 2},36 {x_top + 10},36 {x_bot + 10},168 {x_bot + 2},168" fill="{theme.accent_alt}"/>'
-                )
+            for cid, sid in (("cwA", "swA"), ("cwB", "swB")):
                 dy = next_idx * (th + pad)
                 rows_xml.append(
                     f'<g transform="translate(-266 {dy})">'
-                    f'<g clip-path="url(#cSt)"><use href="#a{tr_i}"/><g clip-path="url(#{cid})"><use href="#a{nxt_i}"/></g>{shutter}</g>'
+                    f'<g clip-path="url(#cSt)"><use href="#a{tr_i}"/><g clip-path="url(#{cid})"><use href="#a{nxt_i}"/></g><use href="#{sid}"/></g>'
                     f'<use href="#bd"/></g>'
                 )
                 next_idx += 1
 
     n_total = len(rows_xml)
     sh = n_total * th + (n_total - 1) * pad
-    strip_svg = (
+    strip_svg = re.sub(
+        r"(\d)\.0(?!\d)",
+        r"\1",
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 {sh}" width="360" height="{sh}">'
-        f'{style_xml}<defs>{"".join(defs_xml)}</defs>{"".join(rows_xml)}</svg>'
+        f'{style_xml}<defs>{"".join(defs_xml)}</defs>{"".join(rows_xml)}</svg>',
     )
     return base64.b64encode(strip_svg.encode("utf-8")).decode("ascii"), th, sh
 
@@ -3110,18 +3112,23 @@ def build_identity_signature_svg(
     glyph_defs_joined = "".join(glyph_defs.values())
     safe_owner = owner.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
 
+    def _fmt_pct(v: float, ndigits: int) -> str:
+        if abs(v) < 1e-5:
+            return "0%"
+        if abs(v - 100.0) < 1e-5:
+            return "100%"
+        return f"{v:.{ndigits}f}".rstrip("0").rstrip(".") + "%"
+
     def x_pct(x0: float, w: float) -> str:
         denom = svg_w - w
         if abs(denom) < 1e-6:
             return "0%"
-        v = (x0 / denom) * 100.0
-        return "100%" if abs(v - 100.0) < 1e-5 else f"{v:.4f}%"
+        return _fmt_pct((x0 / denom) * 100.0, 3)
 
     def y_pct(row_idx: int, th: int, pad: int, sh: int) -> str:
         if row_idx == 0 or sh <= th:
             return "0%"
-        v = (row_idx * (th + pad) / float(sh - th)) * 100.0
-        return "100%" if abs(v - 100.0) < 1e-5 else f"{v:.5f}%"
+        return _fmt_pct((row_idx * (th + pad) / float(sh - th)) * 100.0, 3)
 
     if pose_override in (1, 2, 3):
         act_idx = pose_override
@@ -3204,7 +3211,7 @@ def build_identity_signature_svg(
             p_cr = f"{xp_cr} 0%"
         else:
             y_px = cr_row * (th_cr + crys_pad) - cr_dy_px * crys_ret
-            p_cr = f"{xp_cr} {(y_px / float(sh_cr - th_cr)) * 100.0:.5f}%"
+            p_cr = f"{xp_cr} {_fmt_pct((y_px / float(sh_cr - th_cr)) * 100.0, 3)}"
         p_h = f"{xp_h} {y_pct(h_row, th_h, hold_pad, sh_h)}"
         p_c = f"{xp_c} {y_pct(c_row, th_c, pad_c, sh_c)}"
         p_st = f"{xp_st} {y_pct(st_row, th_st, 4, sh_st)}"

@@ -239,14 +239,14 @@
     ]
   },
   "id_unsplit_spec": {
-    "hold_ms": 2550,
-    "trans_ms": 450,
-    "ret_hold": 1.05,
-    "hold_q": 58,
-    "hold_alpha_q": 73,
-    "ret_cel": 0.6,
-    "cel_q": 40,
-    "cel_alpha_q": 52,
+    "hold_ms": 2600,
+    "trans_ms": 400,
+    "ret_hold": 0.95,
+    "hold_q": 52,
+    "hold_alpha_q": 68,
+    "ret_cel": 0.89,
+    "cel_q": 54,
+    "cel_alpha_q": 70,
     "frames": [
       "p1_i0",
       "p1_i1",
