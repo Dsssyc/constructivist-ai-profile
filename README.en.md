@@ -39,6 +39,8 @@ jobs:
           # config: profile.toml
           # signature_output: dist/signature.svg,dist/signature.png # Optional: 680x180 3-act pop-out animated signature SVG (auto light/dark) & static snapshot
           # signature_dark_output: dist/signature-dark.svg          # Optional: always-dark animated signature SVG
+          # identity_signature_output: dist/signature-lite.svg      # Optional: <=200 KB (626x174, zero <image> tags) evergreen 2.5D 3-act animated identity signature
+          # identity_signature_dark_output: dist/signature-lite-dark.svg
 
       - name: Commit updated SVG
         run: |

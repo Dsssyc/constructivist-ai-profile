@@ -39,6 +39,8 @@ jobs:
           # config: profile.toml
           # signature_output: dist/signature.svg,dist/signature.png # 可选：680x180 论坛三幕破框动态 SVG 签名（自动明暗双主题）与静态快照
           # signature_dark_output: dist/signature-dark.svg          # 可选：固定暗色版动态 SVG 签名
+          # identity_signature_output: dist/signature-lite.svg      # 可选：<=200 KB 无动态数据 2.5D 三幕破框身份签名 SVG（626x174，零 <image> 标签，兼容论坛上传清洗）
+          # identity_signature_dark_output: dist/signature-lite-dark.svg
 
       - name: Commit updated SVG
         run: |
