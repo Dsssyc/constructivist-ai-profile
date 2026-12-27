@@ -1985,22 +1985,22 @@ def build_svg(
                 vid_keys.append(vk)
                 b64_vid[vk] = base64.b64encode((cel_dir / f"{vk}.webp").read_bytes()).decode("ascii")
 
-    # Authentic 2-koma anime rhythm (1.40s = 84 ticks per curated transition across variable N in [15..20],
-    # 15.0s total 3-act cycle; 3.60s hold/plate; legacy <=14-cel packs keep 12.0s / 0.70s cadence).
+    # Keep the first two cuts at 84 ticks. Give the longer return up to four
+    # ticks per cel, borrowing time from the Act III hold within the same cycle.
     if max_trans_cels >= 15:
         act_ticks = 300
         trans_ticks = 84
+        t3_ticks = min(100, max(trans_ticks, 4 * n_by_act[3]))
     else:
         act_ticks = 240
         trans_ticks = round(max_trans_cels * 3.0)
+        t3_ticks = trans_ticks
     total_ticks = 3 * act_ticks
     cycle_ms = round(total_ticks * 1000.0 / 60.0)
-    t1_base = act_ticks - trans_ticks
-    t2_base = 2 * act_ticks - trans_ticks
-    t3_base = 3 * act_ticks - trans_ticks
-    t1_end = t1_base + trans_ticks
-    t2_end = t2_base + trans_ticks
-    t3_end = t3_base + trans_ticks
+    t1_end, t2_end = act_ticks, 2 * act_ticks
+    t1_base = t1_end - trans_ticks
+    t2_base = t2_end - trans_ticks
+    t3_base = total_ticks - t3_ticks
 
     s_hold = 0.44
     ty_hold = -20.56
@@ -2030,7 +2030,7 @@ def build_svg(
         boot_style_block = ""
     else:
         hold_vis_spans: dict[int, list[tuple[float, float]]] = {
-            1: [(0.0, float(t1_base)), (float(t3_end), float(total_ticks))],
+            1: [(0.0, float(t1_base))],
             2: [(float(t1_end), float(t2_base))],
             3: [(float(t2_end), float(t3_base))],
         }
@@ -2067,9 +2067,9 @@ def build_svg(
             vis_cls_blocks.append(
                 f"    .vis-{ik} {{ animation: vis_{ik} {cycle_ms}ms steps(1, end) 0ms infinite; }}"
             )
-        for v_idx, t_base in ((1, float(t1_base)), (2, float(t2_base)), (3, float(t3_base))):
+        for v_idx, t_base, t_end in ((1, t1_base, t1_end), (2, t2_base, t2_end), (3, t3_base, total_ticks)):
             n_v = n_by_act[v_idx]
-            dt_v = float(trans_ticks) / float(n_v)
+            dt_v = (t_end - t_base) / n_v
             for c_idx in range(n_v):
                 vk = f"v{v_idx}_{c_idx:02d}"
                 f0 = t_base + c_idx * dt_v
@@ -2090,7 +2090,13 @@ def build_svg(
         p2_r_enter = 24.0 if mirrored_p2 else 20.0
         p2_in = max(t1_base + 41, t1_end - 8)
         p3_in = max(t2_base + 41, t2_end - 8)
-        p1_reopen = min(total_ticks - 19, max(t3_base + 35, t3_end - 12))
+        # Scale the wipe and halo with the turn. Reserve 19 ticks for both
+        # panels to settle before the first Act I hold at the loop boundary.
+        return_scale = t3_ticks / trans_ticks
+        wipe_p1_start = t3_base + round(10 * return_scale)
+        wipe_p1_end = wipe_p1_start + round(t3_ticks * 0.68)
+        halo_p1_in = t3_base + round(14 * return_scale)
+        p1_reopen = total_ticks - 19
         wipe_span = round(trans_ticks * 0.68)
         beam_dx0 = 48.0 if mirrored_p2 else -48.0
         crystal_dx0 = -326.0 if mirrored_p2 else -26.0
@@ -2114,9 +2120,9 @@ def build_svg(
 
     @keyframes wipeP2    {{ {build_wipe_keyframes(wipe_p2_start, wipe_p2_end, total=total_ticks, curve="smoothstep", direction=wipe_p2_dir, hold_stage=wipe_p2_hold)} }}
     @keyframes wipeP3    {{ {build_wipe_keyframes(t2_base + 10, t2_base + 10 + wipe_span, total=total_ticks, curve="smoothstep")} }}
-    @keyframes wipeP1Top {{ {build_wipe_keyframes(t3_base + 10, t3_base + 10 + wipe_span, total=total_ticks, curve="smoothstep")} }}
+    @keyframes wipeP1Top {{ {build_wipe_keyframes(wipe_p1_start, wipe_p1_end, total=total_ticks, curve="smoothstep")} }}
 
-    @keyframes haloP1     {{ {build_bg_parallax_kf(None, -48.0, start_at_rest=True, reopen_f=t3_base + 14, total=total_ticks)} }}
+    @keyframes haloP1     {{ {build_bg_parallax_kf(None, -48.0, start_at_rest=True, reopen_f=halo_p1_in, total=total_ticks)} }}
     @keyframes beamP2     {{ {build_bg_parallax_kf(t1_base + 18, beam_dx0, total=total_ticks)} }}
     @keyframes mandorlaP3 {{ {build_bg_parallax_kf(t2_base + 14, 52.0, total=total_ticks)} }}
     @keyframes crystalP2  {{ {build_p2_crystal_kf(total=total_ticks, mirrored=mirrored_p2, enter_f=float(t1_end - 7.0), exit_f=float(t2_base), chase_start_f=float(t1_base) if mirrored_p2 else None)} }}

@@ -314,24 +314,29 @@ class RenderProfileTests(unittest.TestCase):
         root = ET.fromstring(svg)
         self.assertEqual(root.attrib["viewBox"], "0 0 1040 430")
         self.assertNotIn("???", svg)
-        # Full 60-cel curated elastic bounce transitions (20 / 20 / 20 clean 1:1-vetted cels on 01_gemini)
-        for v_idx, exp_n in ((1, 20), (2, 20), (3, 20)):
-            for ci in range(exp_n):
-                self.assertIn(f"cel_v{v_idx}_{ci:02d}", svg)
-            self.assertNotIn(f"cel_v{v_idx}_{exp_n:02d}", svg)
-        # Cross-layer character coverage invariant: at every sampled point in [0%, 100%), strictly 1 character layer is visible!
+        self.assertLess(len(svg.encode("utf-8")), 9.5 * 1024**2)
+        transitions = ((20, 216, 300), (20, 516, 600), (26, 800, 900))
+        cels = {el.get("id"): el for el in root.iter("{http://www.w3.org/2000/svg}image")}
+        for act, (count, _, _) in enumerate(transitions, 1):
+            expected = {f"cel_v{act}_{ci:02d}" for ci in range(count)}
+            self.assertEqual({k for k in cels if k and k.startswith(f"cel_v{act}_")}, expected)
+            if act == 3:
+                for key in expected:
+                    self.assertGreaterEqual(int(cels[key].attrib["y"]), 5, key)
+        # Read every visibility stop, including the hidden stops between adjacent cels.
         char_kfs = {}
-        for m_kf in re.finditer(r"@keyframes\s+(vis_(?:p[123](?:_i\d+)?|v[123]_\d+))\s*\{([^}]+)\}", svg):
+        for m_kf in re.finditer(r"@keyframes\s+(vis_(?:p[123](?:_i\d+)?|v[123]_\d+))\s*\{([^\n]+)\}", svg):
             evs = [(float(p), st) for p, st in re.findall(r"([0-9.]+)%\s*\{\s*visibility:\s*(visible|hidden)", m_kf.group(2))]
             char_kfs[m_kf.group(1)] = evs
-        self.assertEqual(len(char_kfs), 3 + 8 + 20 + 20 + 20)
+        self.assertEqual(len(char_kfs), 3 + 8 + sum(count for count, _, _ in transitions))
         # Mirrored Plate II (`plate2_side == "right"`) MUST sweep wipeP2 Left-to-Right with staged dark-stage pause & star escape chase!
         self.assertIn(".bg-p2 { clip-path: polygon(-28% 0%, -28% 0%, -16% 100%, -16% 100%); }", svg)
         self.assertIn("polygon(-28% 0%, 47.92% 0%, 59.92% 100%, -16% 100%)", svg)
         self.assertIn("polygon(-28% 0%, 118% 0%, 130% 100%, -16% 100%)", svg)
         self.assertIn("translate(-326.00px, 154.00px)", svg)
-        for tick_10 in range(1, 9000, 10):
-            pct = tick_10 / 90.0
+        timeline = []
+        for tick in range(900):
+            pct = (tick + 0.5) / 9.0
             active = []
             for k_name, evs in char_kfs.items():
                 cur_st = "hidden"
@@ -343,6 +348,11 @@ class RenderProfileTests(unittest.TestCase):
                 if cur_st == "visible":
                     active.append(k_name)
             self.assertEqual(len(active), 1, f"Expected strictly 1 visible character layer at {pct:.3f}%, got {active}")
+            timeline.append(active[0])
+        for act, (count, start, end) in enumerate(transitions, 1):
+            ticks = [i for i, key in enumerate(timeline) if key.startswith(f"vis_v{act}_")]
+            self.assertEqual(ticks, list(range(start, end)))
+            self.assertEqual(list(dict.fromkeys(timeline[start:end])), [f"vis_v{act}_{i:02d}" for i in range(count)])
         self.assertIn("cel_p1_i0", svg)
         self.assertIn("vis_p2_i2", svg)
         self.assertIn("vis_p3_i2", svg)
@@ -360,7 +370,7 @@ class RenderProfileTests(unittest.TestCase):
         p1_evs = [(float(p), st) for p, st in re.findall(r"([0-9.]+)%\s*\{\s*visibility:\s*(visible|hidden)", m_p1_kf.group(1))]
         self.assertEqual(p1_evs[0], (0.0, "visible"))
         self.assertLessEqual(p1_evs[1][0] * 150.0, 260.0, "Act I landing dwell too long (causes visible freeze!)")
-        self.assertIn("15000ms", svg)    # 2-koma anime rhythm (1.40s/transition, 15.0s cycle)!
+        self.assertIn("15000ms", svg)
         # All 4 repository left accent bars (width="4.5" height="58") on mirrored Plate II MUST share identical x!
         bar_xs = re.findall(r'<rect x="([0-9.]+)" y="[0-9.]+" width="4\.5" height="58"', svg)
         self.assertEqual(len(bar_xs), 4)
