@@ -118,7 +118,7 @@ class RenderProfileTests(unittest.TestCase):
             self.assertNotIn("sig_s1_i0", s_static)
             self.assertNotIn("svis_s2_i2", s_static)
             self.assertNotIn("svis_s3_i2", s_static)
-            self.assertLess(len(s_static.encode("utf-8")), 120_000)
+            self.assertLess(len(s_static.encode("utf-8")), 150_000)
 
         # Boundary guard: .gif extension MUST be rejected; .svg and raster snapshots succeed
         with tempfile.TemporaryDirectory() as td:

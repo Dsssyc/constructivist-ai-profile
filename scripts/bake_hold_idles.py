@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Offline Mined-Kling Hold Micro-Idle Baker (`assets/characters/<id>/idles/`).
+"""Offline Single-Source Master C1 Soft-Body Breeze Micro-Idle Baker (`assets/characters/<id>/idles/`).
 
-Mines low-core-drift / high-peripheral-motion start & end frames from raw 3s Kling 4.5 stage videos
-with a 100% locked camera (`vy0_rest`, zero vertical bob), runs Native-First Voronoi chroma unmixing +
-direct 1.0x -> 4x `RealESRGAN_x4plus_anime_6B` (on both RGB and silhouette alpha, zero 0.68x/bilateral blur),
-and fuses the sub-pixel-aligned `1536x1024` master keyframe across the entire stationary anatomy strictly inside
-the shared deep opaque interior (`dist >= 4.5px @ 2x`, zero finger/hair-tip ghosting, ~85% master sharpness).
+Encodes `2080x860` (`2.0x` Retina `1040x430`) single-source Master C1 soft-body breeze RGBA frames
+into tight integer `1040x430` SVG bounding boxes with a clean outer-edge fringe guard (`#0E0D1E`-safe)
+and writes per-character momentum-continuous hold idle choreography (`idles/meta.json`).
 """
 from __future__ import annotations
 
