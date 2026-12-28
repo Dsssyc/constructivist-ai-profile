@@ -57,11 +57,11 @@ CHAR_IDLE_CHOREO: dict[str, dict[str, object]] = {
             "hold_ms": 2600,
             "trans_ms": 400,
             "ret_hold": 0.94,
-            "hold_q": 50,
-            "hold_alpha_q": 66,
+            "hold_q": 49,
+            "hold_alpha_q": 65,
             "ret_cel": 0.88,
-            "cel_q": 53,
-            "cel_alpha_q": 68,
+            "cel_q": 51,
+            "cel_alpha_q": 67,
             "frames": ["p1_i0", "p1_i1", "p2_i0", "p2_i2", "p3_i0", "p3_i2"],
             "sequences": {
                 "1": [

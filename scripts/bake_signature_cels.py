@@ -40,8 +40,8 @@ ID_HOLD_X0 = 306.0
 ID_HOLD_W = 320.0   # Per-row x0 roams freely across [0 .. 306] (width 320) via CSS background-position-x!
 ID_CEL_X0 = 306.0
 ID_CEL_W = 320.0    # Per-cel x0 follows natural parabolic trajectory across [0 .. 306] (width 320)!
-ID_CRYS_X0 = 216.0
-ID_CRYS_W = 72.0    # Act II left-perch floating twin crystal window x = 216..288
+ID_CRYS_X0 = 254.0
+ID_CRYS_W = 66.0    # Act II full-scale (0.258) left-perch floating twin crystal window x = 254..320
 
 # Mini-cel counts (SIG_CEL_COUNT spans full transition; ID_CEL_COUNT samples pure interior mid-action poses)
 SIG_CEL_COUNT = 8
@@ -79,14 +79,14 @@ CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
             3: (368.0, -11.5, 0.280),
         },
         "id_holds": {
-            1: (266.0, -4.0, 0.242),   # Far-Right perch (x=312..625): hair breaks 69px past right border x=556; nameplate on Left!
-            2: (-12.0, -9.5, 0.224),   # Far-Left perch (x=4..243): hair breaks 14px past left border x=18, crystal at x=227..278; nameplate dodges Right!
-            3: (254.0, -4.0, 0.238),   # Mid-Right perch (x=288..584): V-sign pops 28px above y=36, tail breaks 28px past x=556; nameplate dodges Left!
+            1: (266.0, -4.0, 0.242),   # Far-Right perch (x=312..625): hair breaks 69px past right border x=556; unified nameplate on Left!
+            2: (-18.0, -16.5, 0.258),  # Far-Left perch (x=0.3..276, matched 1:1 head/eye scale!): hair breaks 18px past x=18; unified nameplate on Right!
+            3: (105.5, -4.0, 0.242),   # Dead-Center spotlight perch (x=140..441): V-sign pops 27px above y=36, cleaving Dsss | Λc & ribbons Left/Right!
         },
         "id_hold_x0s": {
             1: 306.0,  # [306..626] (xp = 100%)
             2: 0.0,    # [0..320]   (xp = 0%)
-            3: 274.0,  # [274..594] (xp = 89.542%)
+            3: 130.0,  # [130..450] (xp = 42.484%)
         },
         "id_cel_picks": {
             1: (3, 7, 12, 16),   # Star-hunt crouch gaze -> airborne cat pounce -> look-up chase -> upward star catch
@@ -663,7 +663,7 @@ def _bake_identity_webp_strips(
     ret_crys = 1.15
     pad_h = 3
     pad_c = 2
-    act_x0 = {1: 306.0, 2: 0.0, 3: 274.0}
+    act_x0 = {1: 306.0, 2: 0.0, 3: 130.0}
     if id_hold_x0s:
         for k_a, v_x in id_hold_x0s.items():
             act_x0[int(k_a)] = float(np.clip(v_x, 0.0, ID_SVG_W - ID_HOLD_W))
@@ -786,10 +786,13 @@ def _bake_identity_webp_strips(
         for i in range(n_v):
             u = (i + 1) / float(n_v + 1)
             su = u * u * (3.0 - 2.0 * u)
+            # In v3 (26-cel 3->1 leap), airborne flight completes by i~15 (`u~0.62`) while i=16..25 settle on Far-Right P1!
+            ux = min(1.0, u / 0.64) if (v_idx == 3 and n_v >= 24) else u
+            sux = ux * ux * (3.0 - 2.0 * ux)
             mi = m0 + (m1 - m0) * su
-            tx_track = (hs0 + (hs1 - hs0) * su) - mi * sm_cxs[i]
+            tx_track = (hs0 + (hs1 - hs0) * sux) - mi * sm_cxs[i]
             ty_track = 0.20 * (ty0 + (ty1 - ty0) * su) + 0.80 * ((hys0 + (hys1 - hys0) * su) - mi * sm_cys[i])
-            w0, w1 = (1.0 - u) ** 4, u ** 4
+            w0, w1 = (1.0 - ux) ** 4, ux ** 4
             txi = w0 * tx0 + w1 * tx1 + (1.0 - w0 - w1) * tx_track
             tyi_raw = w0 * ty0 + w1 * ty1 + (1.0 - w0 - w1) * ty_track
             min_ty = 3.5 - mi * raw_tops[i]

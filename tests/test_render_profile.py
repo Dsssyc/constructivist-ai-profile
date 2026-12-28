@@ -548,7 +548,8 @@ class RenderProfileTests(unittest.TestCase):
             "ndigits=0 must never strip integer tens-place zeros from rounded path coordinates",
         )
         self.assertIn("@keyframes sig_bg", id_svg)
-        self.assertIn("@keyframes sigDodge", id_svg)
+        self.assertIn("@keyframes sigWingL", id_svg)
+        self.assertIn("@keyframes sigWingR", id_svg)
         self.assertIn("@keyframes sigStarEsc", id_svg)
         self.assertIn("@keyframes sigShA", id_svg)
         self.assertIn("@keyframes sigShB", id_svg)
@@ -590,10 +591,10 @@ class RenderProfileTests(unittest.TestCase):
             )
             sample_x_pct = float(next(iter(act_h_pos)).split()[0].rstrip("%"))
             act_hold_xs[act_idx] = sample_x_pct
-        # Full-card roaming invariant: Act I perches Far-Right (>=95%), Act II pounces to Far-Left (<=5%), Act III lands Mid-Right!
+        # Full-card 3-station roaming invariant: Act I Far-Right (>=95%), Act II Far-Left (<=5%), Act III Dead-Center (35%..55%)!
         self.assertGreaterEqual(act_hold_xs[1], 95.0)
         self.assertLessEqual(act_hold_xs[2], 5.0)
-        self.assertTrue(65.0 <= act_hold_xs[3] <= 92.0, f"Expected Mid-Right perch for Act III, got {act_hold_xs[3]}%")
+        self.assertTrue(35.0 <= act_hold_xs[3] <= 55.0, f"Expected Dead-Center spotlight perch for Act III, got {act_hold_xs[3]}%")
         # Zero volatile numbers / dates / telemetry labels / bottom GitHub URL
         for forbidden in ("COMMITS", "1Y CADENCE", "FEATURED REPOSITORIES", "GLOBAL METRICS", "DAILY SYNC", "UTC 20", "GITHUB.COM"):
             self.assertNotIn(forbidden, id_svg)
