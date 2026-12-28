@@ -31,6 +31,14 @@ inputs:
     description: "Optional comma- or newline-separated always-dark 680x180 forum signature output path(s) (.svg, .png, or .webp)."
     required: false
     default: ""
+  identity_signature_output:
+    description: "Optional comma- or newline-separated <=200KB 626x174 2.5D pop-out evergreen identity signature output path(s) (.svg animated 3-act poster without `<image>` tags or daily numbers, or .png / .webp)."
+    required: false
+    default: ""
+  identity_signature_dark_output:
+    description: "Optional comma- or newline-separated always-dark <=200KB 626x174 2.5D evergreen identity signature output path(s) (.svg, .png, or .webp)."
+    required: false
+    default: ""
   signature_theme:
     description: "Color theme for signature_output ('auto' follows prefers-color-scheme, 'light', or 'dark')."
     required: false
@@ -64,6 +72,8 @@ runs:
         INPUT_OUTPUT: ${{ inputs.output }}
         INPUT_SIGNATURE_OUTPUT: ${{ inputs.signature_output }}
         INPUT_SIGNATURE_DARK_OUTPUT: ${{ inputs.signature_dark_output }}
+        INPUT_IDENTITY_SIGNATURE_OUTPUT: ${{ inputs.identity_signature_output }}
+        INPUT_IDENTITY_SIGNATURE_DARK_OUTPUT: ${{ inputs.identity_signature_dark_output }}
         INPUT_SIGNATURE_THEME: ${{ inputs.signature_theme }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         ACTION_ROOT: ${{ github.action_path }}
@@ -89,6 +99,24 @@ runs:
               ARGS+=(--signature-dark-output "${sig_dtrimmed}")
             fi
           done < <(printf '%s\n' "${INPUT_SIGNATURE_DARK_OUTPUT}" | tr ',' '\n')
+        fi
+        if [[ -n "${INPUT_IDENTITY_SIGNATURE_OUTPUT}" ]]; then
+          while IFS= read -r id_item; do
+            id_trimmed="${id_item#"${id_item%%[![:space:]]*}"}"
+            id_trimmed="${id_trimmed%"${id_trimmed##*[![:space:]]}"}"
+            if [[ -n "${id_trimmed}" ]]; then
+              ARGS+=(--identity-signature-output "${id_trimmed}")
+            fi
+          done < <(printf '%s\n' "${INPUT_IDENTITY_SIGNATURE_OUTPUT}" | tr ',' '\n')
+        fi
+        if [[ -n "${INPUT_IDENTITY_SIGNATURE_DARK_OUTPUT}" ]]; then
+          while IFS= read -r id_ditem; do
+            id_dtrimmed="${id_ditem#"${id_ditem%%[![:space:]]*}"}"
+            id_dtrimmed="${id_dtrimmed%"${id_dtrimmed##*[![:space:]]}"}"
+            if [[ -n "${id_dtrimmed}" ]]; then
+              ARGS+=(--identity-signature-dark-output "${id_dtrimmed}")
+            fi
+          done < <(printf '%s\n' "${INPUT_IDENTITY_SIGNATURE_DARK_OUTPUT}" | tr ',' '\n')
         fi
         if [[ -n "${INPUT_SIGNATURE_THEME}" ]]; then
           ARGS+=(--signature-theme "${INPUT_SIGNATURE_THEME}")
