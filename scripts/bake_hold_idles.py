@@ -57,7 +57,7 @@ CHAR_IDLE_CHOREO: dict[str, dict[str, object]] = {
             "hold_ms": 2600,
             "trans_ms": 400,
             "ret_hold": 0.94,
-            "hold_q": 49,
+            "hold_q": 46,
             "hold_alpha_q": 65,
             "ret_cel": 0.88,
             "cel_q": 51,

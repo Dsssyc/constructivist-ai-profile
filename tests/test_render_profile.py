@@ -158,6 +158,30 @@ class RenderProfileTests(unittest.TestCase):
             self.assertIn("#B166FF", svg)
             self.assertNotIn("{{ACCENT}}", svg)
 
+            # A counter, a second letter starting with relative m, a dot over a stem,
+            # and three separate elements. Transforms must be applied before clustering.
+            cfg.wordmark_svg_content = (
+                '<g transform="translate(10 0)" fill="{{PRIMARY}}">'
+                '<path fill-rule="evenodd" d="M0 0V-60H50V0ZM10-10H40V-50H10Z m50 10v-60h40V0Z"/>'
+                '<g transform="scale(2)"><rect x="55" y="-20" width="7" height="20"/>'
+                '<circle cx="58" cy="-26" r="3"/></g></g>'
+                '<polygon fill="{{ACCENT}}" points="146,0 158,-60 172,0"/>'
+                '<path d="M180 0Q198-70 208 0ZM218 0H240V-50Z"/>'
+            )
+            identity = rp.build_identity_signature_svg("any-user", "01_gemini", cfg)
+            mark = ET.fromstring(identity).find('.//*[@class="mark"]')
+            self.assertIsNotNone(mark)
+            assert mark is not None
+            self.assertEqual(len(mark), 6)
+            first = mark[0].find(".//{*}path")
+            assert first is not None
+            self.assertEqual(first.get("fill-rule"), "evenodd")
+            self.assertEqual(first.attrib["d"].count("M"), 2)
+            self.assertIn("M60 0v-60", identity)
+            self.assertIsNotNone(mark[2].find(".//{*}circle"))
+            self.assertIsNotNone(mark[2].find(".//{*}rect"))
+            self.assertNotIn("{{", ET.tostring(mark, encoding="unicode"))
+
     def test_org_contributed_public_repos_merged_and_unrelated_filtered(self) -> None:
         from unittest import mock
 
@@ -302,6 +326,13 @@ class RenderProfileTests(unittest.TestCase):
         long_user = "a" * 39
         svg = rp.build_svg(long_user, "01_gemini", sample_stats(long_user), dt.date(2026, 12, 25), rp.ProfileConfig())
         ET.fromstring(svg)
+        handle = "abcdefghijklmnopqrstuvwxyz0123456789xyz"
+        compact = rp.build_identity_signature_svg(handle, "01_gemini", rp.ProfileConfig())
+        mark = ET.fromstring(compact).find('.//*[@class="mark"]')
+        assert mark is not None
+        self.assertTrue(6 <= len(mark) <= 10)
+        self.assertEqual(len(mark.findall(".//{*}use")), len(handle), "a long handle must not be ellipsized")
+        self.assertLessEqual(len(compact.encode()), 200_000)
 
     def test_shift_svg_path_preserves_cubic_bezier_c_commands(self) -> None:
         shifted = rp.shift_svg_path_x("M10 -20C15 -25 25 -30 30 -20L40 0H50V-10Z", 100.0)
@@ -497,7 +528,9 @@ class RenderProfileTests(unittest.TestCase):
             for kf_m in re.finditer(r"@keyframes\s+([A-Za-z0-9_-]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}", top_css):
                 kf_name = kf_m.group(1)
                 kf_body = kf_m.group(2)
-                pcts = [float(p) for p in re.findall(r"(-?\d+(?:\.\d+)?)%\s*\{", kf_body)]
+                # Include both ends of grouped holds, excluding percentages inside declarations.
+                selectors = re.sub(r"\{[^{}]*\}", "", kf_body)
+                pcts = [float(p) for p in re.findall(r"(-?\d+(?:\.\d+)?)%", selectors)]
                 self.assertGreaterEqual(len(pcts), 2, f"{label}/{kf_name}: too few keyframe stops")
                 for p in pcts:
                     self.assertGreaterEqual(p, 0.0, f"{label}/{kf_name}: negative keyframe stop {p}%")
@@ -506,13 +539,13 @@ class RenderProfileTests(unittest.TestCase):
                     self.assertLess(a, b, f"{label}/{kf_name}: non-increasing or duplicate keyframe stops {a}% -> {b}%")
 
     def test_identity_signature_dateless_compact_and_offline(self) -> None:
+        import base64
         import subprocess
 
-        # Exact Discourse UploadCreator::ALLOWED_SVG_ELEMENTS allowlist (discourse/lib/upload_creator.rb)
+        # Keep both the outer SVG and the CSS stage inside the direct-upload subset.
         discourse_allowed_svg_tags = {
-            "circle", "clipPath", "defs", "ellipse", "feGaussianBlur", "filter", "g", "line",
-            "linearGradient", "marker", "path", "polygon", "polyline", "radialGradient",
-            "rect", "stop", "style", "svg", "text", "textPath", "tref", "tspan", "use",
+            "circle", "clipPath", "defs", "ellipse", "g", "line", "path", "polygon",
+            "polyline", "rect", "style", "svg", "use",
         }
 
         def assert_survives_discourse_clean_svg(svg_str: str) -> None:
@@ -526,6 +559,8 @@ class RenderProfileTests(unittest.TestCase):
                     self.assertFalse(ak.lower().startswith("on"), f"Event attribute {ak} forbidden")
                     if local_tag == "use" and ak in ("href", "xlink:href"):
                         self.assertTrue(attr_v.startswith("#"), f"<use href={attr_v!r}> would be stripped by Discourse clean_svg!")
+            for stage in re.findall(r'data:image/svg\+xml;base64,([^"]+)', svg_str):
+                assert_survives_discourse_clean_svg(base64.b64decode(stage).decode())
 
         cfg = rp.ProfileConfig(
             ribbons=("SPATIAL COMPUTING // FLOW VISUALIZATION", "MULTI-AGENT SYSTEMS // GRAPHICS"),
@@ -539,7 +574,7 @@ class RenderProfileTests(unittest.TestCase):
         self.assertLessEqual(int(root.attrib["height"]), 220)
         assert_survives_discourse_clean_svg(id_svg)
         size_bytes = len(id_svg.encode("utf-8"))
-        # Strict <= 200 KB (< 200,000 bytes) invariant with 9 unsplit hold+idle tiles + 18 2-koma cels + full-card kinetic stage!
+        # Nine unsplit hold/idle tiles and twelve roaming cels share this budget with the type.
         self.assertLessEqual(size_bytes, 200_000, f"Identity signature exceeds 200 KB ceiling: {size_bytes:,} bytes")
         # Full 3-act character animation retained via Discourse-safe root-<svg> multi-layer CSS background strips (zero <image> tags!)
         self.assertEqual(
@@ -548,8 +583,32 @@ class RenderProfileTests(unittest.TestCase):
             "ndigits=0 must never strip integer tens-place zeros from rounded path coordinates",
         )
         self.assertIn("@keyframes sig_bg", id_svg)
-        self.assertIn("@keyframes sigWingL", id_svg)
-        self.assertIn("@keyframes sigWingR", id_svg)
+        self.assertNotIn("sigWing", id_svg)
+        bodies = root.findall('.//*[@transform-origin]')
+        self.assertTrue(6 <= sum(el.attrib["class"].startswith("g") for el in bodies) <= 10)
+        self.assertEqual(sum(el.attrib["class"].startswith("r") for el in bodies), 4)
+        self.assertEqual(sum(el.attrib["class"].startswith("t") for el in bodies), 4)
+        self.assertTrue(8 <= len(root.findall('.//*[@class="dust"]')) <= 14)
+        launches = []
+        for body in bodies:
+            name = body.attrib["class"]
+            motion = re.search(rf"@keyframes {name}\{{((?:[^{{}}]|\{{[^{{}}]*\}})*)\}}", root[0].text or "")
+            self.assertIsNotNone(motion)
+            assert motion is not None
+            track = motion.group(1)
+            self.assertNotIn("opacity", track)
+            self.assertIn(f".{name}{{animation:{name} ", root[-1].text or "")
+            if name.startswith("g"):
+                launches.append(float(track.split("%")[0]))
+            matrices = [list(map(float, m.split(","))) for m in re.findall(r"matrix\(([^)]+)\)", track)]
+            self.assertTrue(any(abs(b) > .01 and abs(y) > 5 for _, b, _, _, _, y in matrices))
+            for a, b, c, d, _, _ in matrices:
+                self.assertAlmostEqual(a * d - b * c, 1.0, delta=.02, msg="squash and stretch must conserve area")
+            holds = re.findall(r"([\d.]+)%,([\d.]+)%\{transform:translate\([^)]+\)\}", track)
+            self.assertEqual(len(holds), 2)
+            for start, end in holds:
+                self.assertGreaterEqual((float(end) - float(start)) * 90, 2000, "keep two seconds of still reading time")
+        self.assertTrue(all(a > b for a, b in zip(launches, launches[1:])), "the incoming pounce reaches the right edge first")
         self.assertIn("@keyframes sigStarEsc", id_svg)
         self.assertIn("@keyframes sigShA", id_svg)
         self.assertIn("@keyframes sigShB", id_svg)
