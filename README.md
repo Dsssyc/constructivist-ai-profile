@@ -6,6 +6,18 @@
 
 角色形象基于 [ZipZipPipe (`lmy414/ai-chan-sheets`)](https://github.com/lmy414/ai-chan-sheets) 的 AI 拟人设定演绎，目前内置角色为 **`01_gemini`**。输出为单文件自包含 SVG（兼容 GitHub `<img>` 沙箱，无需外部脚本或字体请求），循环呈现三幕统计面板：全年贡献矩阵、代表自研仓库、语言占比与全局统计。
 
+## 效果预览（`01_gemini` · Lorem Ipsum 示例数据）
+
+<p align="center">
+  <img src="./examples/01_gemini_profile.svg" width="100%" alt="01_gemini Constructivist Profile Showcase (Lorem Ipsum)" />
+</p>
+
+<p align="center">
+  <img src="./examples/01_gemini_signature_lite.svg" width="626" alt="01_gemini Forum Identity Signature Showcase (Lorem Ipsum)" />
+</p>
+
+> 上方预览使用乱数假文（`lorem-ipsum`）与 README 展示压缩栅格（完整保留全部 78 帧动画与纯矢量字形，约 1.9 MiB）；实际 Action 默认输出全分辨率 2K 角色图层。
+
 ## 快速使用（GitHub Action）
 
 在你的同名主页仓库 `<username>/<username>` 中新建 `.github/workflows/profile.yml`：
@@ -92,6 +104,7 @@ character = "01_gemini"
 
 ```bash
 python3 scripts/render_profile.py --owner octocat --output dist/profile.svg
+python3 scripts/build_readme_examples.py
 python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 

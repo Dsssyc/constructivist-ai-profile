@@ -737,6 +737,46 @@ class RenderProfileTests(unittest.TestCase):
                 rp._http_json("https://api.github.com/users/missing")
         self.assertEqual(len(calls_404), 1)
 
+    def test_readme_lorem_ipsum_examples_valid_and_within_budget(self) -> None:
+        import build_readme_examples as bre
+
+        st = bre.lorem_ipsum_stats()
+        cfg = bre.lorem_ipsum_config("01_gemini")
+        self.assertEqual(st["owner"], "lorem-ipsum")
+        self.assertEqual(len(st["top_repos"]), 4)
+        self.assertEqual(sum(w for _, w in st["languages"]), 1_000_000)
+        self.assertEqual(cfg.character, "01_gemini")
+
+        p_svg_path = REPO_ROOT / "examples/01_gemini_profile.svg"
+        s_svg_path = REPO_ROOT / "examples/01_gemini_signature_lite.svg"
+        self.assertTrue(p_svg_path.is_file())
+        self.assertTrue(s_svg_path.is_file())
+
+        p_bytes = p_svg_path.read_bytes()
+        s_bytes = s_svg_path.read_bytes()
+        self.assertLessEqual(len(p_bytes), 2_200_000)
+        self.assertGreater(len(p_bytes), 1_000_000)
+        self.assertLessEqual(len(s_bytes), 200_000)
+
+        p_txt = p_bytes.decode("utf-8")
+        s_txt = s_bytes.decode("utf-8")
+        p_root = ET.fromstring(p_txt)
+        s_root = ET.fromstring(s_txt)
+        self.assertEqual(p_root.attrib["viewBox"], "0 0 1040 430")
+        self.assertEqual(s_root.attrib["viewBox"], "0 0 626 174")
+        self.assertIn("lorem-ipsum // GitHub Profile", p_txt)
+        self.assertIn("lorem-ipsum // GitHub Identity Signature", s_txt)
+        self.assertNotIn("<image", s_txt)
+        home_lc = str(Path.home()).lower()
+        for forbidden in ("dsssyc", home_lc):
+            self.assertNotIn(forbidden, p_txt.lower())
+            self.assertNotIn(forbidden, s_txt.lower())
+
+        for readme_name in ("README.md", "README.en.md"):
+            rd = (REPO_ROOT / readme_name).read_text(encoding="utf-8")
+            self.assertIn("./examples/01_gemini_profile.svg", rd)
+            self.assertIn("./examples/01_gemini_signature_lite.svg", rd)
+
 
 if __name__ == "__main__":
     unittest.main()
