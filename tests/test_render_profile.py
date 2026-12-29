@@ -93,8 +93,8 @@ class RenderProfileTests(unittest.TestCase):
         self.assertIn("prefers-color-scheme: dark", anim_svg)
         self.assertIn("--sc-bg:#121124", anim_svg)
         self.assertIn("sig_sv1_00", anim_svg)
-        self.assertIn("sig_sv2_07", anim_svg)
-        self.assertIn("sig_sv3_07", anim_svg)
+        self.assertIn("sig_sv2_11", anim_svg)
+        self.assertIn("sig_sv3_11", anim_svg)
         self.assertIn("sig_s1_i0", anim_svg)
         self.assertIn("svis_s2_i2", anim_svg)
         self.assertIn("svis_s3_i2", anim_svg)
@@ -102,7 +102,7 @@ class RenderProfileTests(unittest.TestCase):
         self.assertNotIn("01 · GEMINI", anim_svg)
         self.assertNotIn("CAM 0", anim_svg)
         self.assertNotIn("OPERATOR", anim_svg)
-        self.assertLess(len(anim_svg.encode("utf-8")), 800_000)
+        self.assertLess(len(anim_svg.encode("utf-8")), 750_000)
         # Full-card 2.5D geometry: inner frame x=14..666 y=18..178.5, pop-out clip 0..680 x 0..178.5.
         self.assertIn('<rect x="14.0" y="18.0" width="652.0" height="160.5" rx="3"/>', anim_svg)
         self.assertIn('<clipPath id="sigPopClip"><rect x="0" y="0" width="680" height="178.5"/></clipPath>', anim_svg)
@@ -125,14 +125,46 @@ class RenderProfileTests(unittest.TestCase):
             m.group(1): m.group(2)
             for m in re.finditer(r"@keyframes\s+([A-Za-z0-9_-]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}", top_css_stage)
         }
-        for idx in list(h_ids) + list(b_ids):
-            nm = ("h" if idx in h_ids else "b") + idx
+        # A pose swap must neither double-expose the character nor leave a blank frame.
+        events = {}
+        for nm, track in kf_tracks.items():
+            if nm.startswith("svis_"):
+                for pct, state in re.findall(r"([0-9.]+)%\s*\{\s*visibility: (visible|hidden)", track):
+                    events.setdefault(float(pct), []).append((nm, state))
+        visible = set()
+        sequence = []
+        times = sorted(events)
+        for t, end in zip(times, times[1:] + [100.]):
+            for name, state in events[t]:
+                if state == "visible":
+                    visible.add(name)
+                else:
+                    visible.discard(name)
+            self.assertEqual(len(visible), 1, f"character exposure at {t}%")
+            pose = next(iter(visible))
+            if pose.startswith("svis_sv"):
+                self.assertTrue(40 <= (end - t) * 135 <= 45)
+                sequence.append(pose)
+        self.assertEqual(sequence, [f"svis_sv{act}_{i:02d}" for act in (1, 2, 3) for i in range(12)])
+        self.assertIn("sigTravel", boot_css_stage)
+        self.assertEqual(len(root.findall('.//*[@class="sig-travel"]/{*}use')), 36)
+        for nm in [f"h{i}" for i in h_ids] + [f"b{i}" for i in b_ids]:
             self.assertIn(nm, kf_tracks)
             track = kf_tracks[nm]
             if nm.startswith("h"):
                 self.assertNotIn("opacity", track, "persistent top header must never fade with opacity")
             mats = [list(map(float, x.split(","))) for x in re.findall(r"matrix\(([^)]+)\)", track)]
-            self.assertTrue(any(abs(m[1]) > .01 and abs(m[5]) > 5 for m in mats), f"{nm}: missing 2D capsule deflection")
+            if nm.startswith("h"):
+                self.assertTrue(any(abs(m[1]) > .01 and abs(m[5]) > 5 for m in mats), f"{nm}: missing bank")
+            else:
+                # Short rail travel with a much smaller return stroke. A wide rule near
+                # the centreline can travel almost horizontally, with very little roll.
+                offsets = [m[4] for m in mats]
+                self.assertLess(min(offsets), 0)
+                self.assertGreater(max(offsets), 0)
+                self.assertLessEqual(max(math.hypot(m[4], m[5]) for m in mats), 48)
+                self.assertLess(max(abs(m[1]) for m in mats), .07)
+            self.assertRegex(boot_css_stage, rf"\.{nm}\{{animation:{nm} \d+ms cubic-bezier\([.\d]+,0,[.\d]+,1\)")
             for a, b, c, d, _e, _f in mats:
                 self.assertAlmostEqual(a * d - b * c, 1.0, delta=.005, msg=f"{nm}: non area-preserving matrix")
         # Header remains opacity-1 and dust never fades.
@@ -166,7 +198,9 @@ class RenderProfileTests(unittest.TestCase):
                 if "matrix(" in stop_m.group(2):
                     return float(stop_m.group(1).split(",")[0].rstrip("%"))
             raise AssertionError("no matrix stop")
-        # Wavefront arrives from the right: rightmost heat cluster scatters before leftmost; PEAK is hit early.
+        # The pounce reaches the right edge of each line before the left edge.
+        self.assertLess(first_matrix_pct(kf_tracks["h11"]), first_matrix_pct(kf_tracks["h0"]))
+        self.assertLess(first_matrix_pct(kf_tracks["h15"]), first_matrix_pct(kf_tracks["h12"]))
         self.assertLess(first_matrix_pct(kf_tracks["b13"]), first_matrix_pct(kf_tracks["b2"]))
         self.assertLess(first_matrix_pct(kf_tracks["b16"]), first_matrix_pct(kf_tracks["b2"]))
         # Act II modular blocks hold seamlessly >= 2.7 s (20% of 13.5 s cycle) at exact 0 px.
@@ -687,7 +721,7 @@ class RenderProfileTests(unittest.TestCase):
         self.assertEqual(len(mark_el), 12)
         self.assertEqual(len(mark_el.findall(".//{*}use")), len("ada-lovelace"))
         unique_mats = set()
-        ripple_by_act = {0: 0, 1: 0, 2: 0}
+        launches = {}
         for body in bodies:
             name = body.attrib["class"]
             motion = re.search(rf"@keyframes {name}\{{((?:[^{{}}]|\{{[^{{}}]*\}})*)\}}", root[0].text or "")
@@ -701,9 +735,9 @@ class RenderProfileTests(unittest.TestCase):
             first_pcts, first_tf = stops[0]
             last_pcts, last_tf = stops[-1]
             self.assertEqual(first_pcts.split(",")[0], "0%")
-            self.assertEqual(first_tf, "translate(0px)", "frame start must close at exact 0.0 px")
+            self.assertEqual(first_tf, "none;translate:0px", "both components must start at home")
             self.assertEqual(last_pcts.split(",")[-1], "100%")
-            self.assertEqual(last_tf, "translate(0px)", "frame end must close at exact 0.0 px")
+            self.assertEqual(last_tf, first_tf, "both components must close exactly at the loop seam")
             matrices = [list(map(float, m.split(","))) for m in re.findall(r"matrix\(([^)]+)\)", track)]
             self.assertTrue(any(abs(b) > .01 and abs(y) > 5 for _, b, _, _, _, y in matrices))
             self.assertGreaterEqual(len({tuple(round(v, 2) for v in m[:4]) for m in matrices}), 2,
@@ -711,27 +745,23 @@ class RenderProfileTests(unittest.TestCase):
             for a, b, c, d, _, _ in matrices:
                 self.assertAlmostEqual(a * d - b * c, 1.0, delta=.005, msg="squash and stretch must conserve area")
                 unique_mats.add((round(a, 3), round(b, 3), round(c, 3), round(d, 3)))
-            long_still = 0
-            prev_translate = None
-            for pcts_s, tf in stops:
-                pcts = [float(x.rstrip("%")) for x in pcts_s.split(",")]
-                if len(pcts) >= 2 and (pcts[-1] - pcts[0]) >= 20.0:
-                    long_still += 1
-                m_id = re.match(r"matrix\(1,0,0,1,([-\d.]+),([-\d.]+)\)", tf)
-                if m_id and prev_translate is not None:
-                    dock = float(prev_translate)
-                    ex, ey = float(m_id.group(1)) - dock, float(m_id.group(2))
-                    mag = (ex * ex + ey * ey) ** 0.5
-                    self.assertTrue(1.15 <= mag <= 2.25, f"{name}: near-field ripple {mag:.2f}px outside 1.2..2.2 px")
-                    pk = pcts[0]
-                    act_i = 0 if 24.0 <= pk < 28.0 else (1 if 57.0 <= pk < 61.0 else 2)
-                    ripple_by_act[act_i] += 1
-                mt = re.match(r"translate\(([-\d.]+)px\)", tf)
-                if mt:
-                    prev_translate = mt.group(1)
-            self.assertGreaterEqual(long_still, 3, "each act needs >=1.8s completely still reading window")
-        self.assertGreaterEqual(len(unique_mats), 12, "multi-capsule field must split across x/height lanes")
-        self.assertTrue(all(v >= 1 for v in ripple_by_act.values()), f"ripple missing act: {ripple_by_act}")
+            # The hold is quiet through both idle cycles. The next pressure wave launches
+            # from the cat-facing edge, and bank and horizontal throw peak at different times.
+            holds = []
+            for selectors, tf in stops:
+                times = [float(p.rstrip("%")) for p in selectors.split(",")]
+                if tf.startswith("none;translate:") and len(times) > 1 and times[-1] - times[0] >= 25:
+                    holds.append(times[-1])
+            self.assertEqual(len(holds), 3, "each act needs a completely still reading window")
+            launches[name] = holds
+            self.assertRegex(root[-1].text or "", rf"\.{name}\{{animation:{name} 9s cubic-bezier\([.\d]+,0,[.\d]+,1\)")
+            self.assertIn("{translate:", track)
+        self.assertGreaterEqual(len(unique_mats), 12, "the wave should vary across the two lanes")
+        self.assertLess(launches["g11"][0], launches["g0"][0])
+        self.assertLess(launches["g0"][1], launches["g5"][1])
+        self.assertLess(launches["g6"][2], launches["g11"][2])
+        self.assertLess(launches["g11"][2], launches["g0"][2], "the receiving wing yields on impact")
+        self.assertIn("sigPan 9000ms", root[-1].text or "")
         self.assertIn("@keyframes sigStarEsc", id_svg)
         self.assertIn("@keyframes sigShA", id_svg)
         self.assertIn("@keyframes sigShB", id_svg)
@@ -849,7 +879,18 @@ class RenderProfileTests(unittest.TestCase):
     def _track_matrices(svg: str, name: str) -> list[list[float]]:
         m = re.search(rf"@keyframes {name}{{((?:[^{{}}]|\{{[^{{}}]*\}})*)\}}", svg)
         assert m is not None, name
-        return [list(map(float, x.split(","))) for x in re.findall(r"matrix\(([^)]+)\)", m.group(1))]
+        track = m.group(1)
+        # Independent CSS translation interpolates monotonically between its extrema.
+        # Check both bounding positions for each local deformation, including overshoot.
+        shifts = [(float(t), float(x)) for times, x in re.findall(r"([\d.,%]+)\{[^}]*translate:([-\d.]+)px", track)
+                  for t in re.findall(r"([\d.]+)%", times)]
+        combined = []
+        for t, mat in re.findall(r"([\d.]+)%\{transform:matrix\(([^)]+)\)", track):
+            a, b, c, d, e, f = map(float, mat.split(","))
+            before = max(pair for pair in shifts if pair[0] <= float(t))
+            after = min(pair for pair in shifts if pair[0] >= float(t))
+            combined.extend([a, b, c, d, e + x, f] for _, x in (before, after))
+        return combined
 
     def _assert_flight_inside(
         self, svg: str, parts: list, bounds: tuple[float, float, float, float], label: str, track_of=None,
@@ -1088,9 +1129,11 @@ class RenderProfileTests(unittest.TestCase):
 
         sig_25 = rp.build_signature_svg("ada-lovelace", "01_gemini", st, d, rp.ProfileConfig(quality=25))
         sig_50 = rp.build_signature_svg("ada-lovelace", "01_gemini", st, d, rp.ProfileConfig(quality=50))
+        sig_99 = rp.build_signature_svg("ada-lovelace", "01_gemini", st, d, rp.ProfileConfig(quality=99))
         sig_100 = rp.build_signature_svg("ada-lovelace", "01_gemini", st, d, rp.ProfileConfig(quality=100))
         self.assertLess(len(sig_25.encode("utf-8")), len(sig_50.encode("utf-8")))
-        self.assertLess(len(sig_50.encode("utf-8")), len(sig_100.encode("utf-8")))
+        self.assertLess(len(sig_50.encode("utf-8")), len(sig_99.encode("utf-8")))
+        self.assertLess(len(sig_99.encode("utf-8")), len(sig_100.encode("utf-8")))
 
     def test_readme_lorem_ipsum_examples_valid_and_within_budget(self) -> None:
         import build_readme_examples as bre
@@ -1117,7 +1160,7 @@ class RenderProfileTests(unittest.TestCase):
         self.assertGreater(len(p_bytes), 1_000_000)
         self.assertLessEqual(len(sig_bytes), 500_000)
         self.assertGreater(len(sig_bytes), 200_000)
-        self.assertLessEqual(len(s_bytes), 200_000)
+        self.assertLessEqual(len(s_bytes), 197_500)
 
         p_txt = p_bytes.decode("utf-8")
         sig_txt = sig_bytes.decode("utf-8")
