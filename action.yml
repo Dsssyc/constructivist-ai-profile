@@ -43,6 +43,10 @@ inputs:
     description: "Color theme for signature_output ('auto' follows prefers-color-scheme, 'light', or 'dark')."
     required: false
     default: "auto"
+  quality:
+    description: "Embedded character raster quality tier (20..100). Defaults to profile.toml quality or 50 (~50% byte size, <5 MB Camo-safe; 100 = raw 2K; 25 = compact ~2 MB)."
+    required: false
+    default: ""
   github_token:
     description: "GitHub token for GraphQL contribution calendar & language byte queries."
     required: false
@@ -61,7 +65,7 @@ runs:
       run: |
         sudo apt-get update -qq
         sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
-        python3 -m pip install --quiet --disable-pip-version-check fonttools
+        python3 -m pip install --quiet --disable-pip-version-check fonttools pillow
 
     - name: Render Constructivist 3-Plate Profile SVG
       shell: bash
@@ -75,6 +79,7 @@ runs:
         INPUT_IDENTITY_SIGNATURE_OUTPUT: ${{ inputs.identity_signature_output }}
         INPUT_IDENTITY_SIGNATURE_DARK_OUTPUT: ${{ inputs.identity_signature_dark_output }}
         INPUT_SIGNATURE_THEME: ${{ inputs.signature_theme }}
+        INPUT_QUALITY: ${{ inputs.quality }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         ACTION_ROOT: ${{ github.action_path }}
       run: |
@@ -126,5 +131,8 @@ runs:
         fi
         if [[ -n "${INPUT_CHARACTER}" ]]; then
           ARGS+=(--character "${INPUT_CHARACTER}")
+        fi
+        if [[ -n "${INPUT_QUALITY}" ]]; then
+          ARGS+=(--quality "${INPUT_QUALITY}")
         fi
         python3 "${ACTION_ROOT}/scripts/render_profile.py" "${ARGS[@]}"

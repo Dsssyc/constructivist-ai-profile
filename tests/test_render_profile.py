@@ -53,13 +53,13 @@ def sample_stats(owner: str = "ada-lovelace") -> dict:
                 "topics": ["SIMD", "GEOMETRY"],
             },
             {
-                "name": "flow-field-polymorphism-ultra-long-repository-identifier-stress-check",
+                "name": "symbolic-tensor-algebra-ultra-long-repository-identifier-stress-check",
                 "stars": 980,
                 "forks": 64,
                 "pushed_at": "2026-11-12",
                 "language": "TypeScript",
-                "description": "多尺度各向异性流场纹理与空间矢量符号渲染管线（中文按需转曲测试）。",
-                "topics": ["WEBGPU", "GIS"],
+                "description": "多后端符号张量代数与中间表示优化编译管线（中文按需转曲测试）。",
+                "topics": ["SIMD", "COMPILERS"],
             },
         ],
     }
@@ -276,9 +276,9 @@ class RenderProfileTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             p_cfg = Path(td) / "profile.toml"
-            p_cfg.write_text('orgs = ["world-in-progress"]\n', encoding="utf-8")
+            p_cfg.write_text('orgs = ["acme-open-source"]\n', encoding="utf-8")
             cfg = rp.load_profile_config(p_cfg)
-            self.assertEqual(cfg.orgs, ("world-in-progress",))
+            self.assertEqual(cfg.orgs, ("acme-open-source",))
 
             bad_cfg = Path(td) / "bad_org.toml"
             bad_cfg.write_text('orgs = ["invalid/org!"]\n', encoding="utf-8")
@@ -331,12 +331,12 @@ class RenderProfileTests(unittest.TestCase):
                         "nodes": [
                             # Member org contributed repo -> MUST be included as org/repo!
                             {
-                                "name": "c-two",
-                                "nameWithOwner": "world-in-progress/c-two",
+                                "name": "vector-runtime",
+                                "nameWithOwner": "acme-open-source/vector-runtime",
                                 "isPrivate": False,
                                 "isFork": False,
-                                "owner": {"login": "world-in-progress"},
-                                "description": "Distributed spatial runtime",
+                                "owner": {"login": "acme-open-source"},
+                                "description": "Distributed compiler runtime",
                                 "stargazerCount": 6,
                                 "forkCount": 1,
                                 "pushedAt": "2026-12-25",
@@ -362,10 +362,10 @@ class RenderProfileTests(unittest.TestCase):
                             # Private org repo -> MUST NEVER leak onto public profile!
                             {
                                 "name": "secret-lab",
-                                "nameWithOwner": "world-in-progress/secret-lab",
+                                "nameWithOwner": "acme-open-source/secret-lab",
                                 "isPrivate": True,
                                 "isFork": False,
-                                "owner": {"login": "world-in-progress"},
+                                "owner": {"login": "acme-open-source"},
                                 "description": "Secret",
                                 "stargazerCount": 99,
                                 "forkCount": 9,
@@ -385,8 +385,8 @@ class RenderProfileTests(unittest.TestCase):
             if url.endswith("/graphql"):
                 return fake_graphql
             if "/users/ada-lovelace/orgs" in url:
-                return [{"login": "world-in-progress"}]
-            if "/orgs/world-in-progress/repos" in url:
+                return [{"login": "acme-open-source"}]
+            if "/orgs/acme-open-source/repos" in url:
                 return []
             return []
 
@@ -399,7 +399,7 @@ class RenderProfileTests(unittest.TestCase):
         self.assertEqual(st["own_repos"], 3)  # 2 personal + 1 contributed public member-org repo
         self.assertEqual(st["stars"], 37)     # 1 + 30 + 6 (excludes torvalds/linux 180k & secret-lab 99)
         self.assertEqual(st["total_forks"], 6)
-        self.assertEqual([r["name"] for r in st["top_repos"]], ["personal-engine", "world-in-progress/c-two"])
+        self.assertEqual([r["name"] for r in st["top_repos"]], ["personal-engine", "acme-open-source/vector-runtime"])
         self.assertEqual(st["languages"][0][0], "Rust")
         self.assertNotIn("secret-lab", str(st))
         self.assertNotIn("linux", str(st))
@@ -653,7 +653,7 @@ class RenderProfileTests(unittest.TestCase):
                 assert_survives_discourse_clean_svg(base64.b64decode(stage).decode())
 
         cfg = rp.ProfileConfig(
-            ribbons=("SPATIAL COMPUTING // FLOW VISUALIZATION", "MULTI-AGENT SYSTEMS // GRAPHICS"),
+            ribbons=("DISTRIBUTED SYSTEMS // COMPILERS", "OPEN SOURCE // ARCHITECTURE"),
             character="01_gemini",
         )
         # Works with stats=None (zero GitHub API dependency when ribbons are configured!)
@@ -798,7 +798,7 @@ class RenderProfileTests(unittest.TestCase):
             td_p = Path(td)
             toml_p = td_p / "profile.toml"
             toml_p.write_text(
-                'ribbons = ["SPATIAL COMPUTING // FLOW VISUALIZATION", "MULTI-AGENT SYSTEMS // GRAPHICS"]\n'
+                'ribbons = ["DISTRIBUTED SYSTEMS // COMPILERS", "OPEN SOURCE // ARCHITECTURE"]\n'
                 'character = "01_gemini"\n',
                 encoding="utf-8",
             )
@@ -1060,6 +1060,38 @@ class RenderProfileTests(unittest.TestCase):
                 rp._http_json("https://api.github.com/users/missing")
         self.assertEqual(len(calls_404), 1)
 
+    def test_quality_tier_monotonic_scaling_and_validation(self) -> None:
+        for bad_q in (0, 19, 101, True, False, "50", 50.0):
+            with self.assertRaises(ValueError):
+                rp.validate_quality(bad_q)
+            with self.assertRaises(ValueError):
+                rp.ProfileConfig(quality=bad_q)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as td:
+            p_ok = Path(td) / "ok.toml"
+            p_ok.write_text("quality = 75\n", encoding="utf-8")
+            self.assertEqual(rp.load_profile_config(p_ok).quality, 75)
+            p_bad = Path(td) / "bad.toml"
+            p_bad.write_text("quality = 10\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rp.load_profile_config(p_bad)
+
+        st = sample_stats("ada-lovelace")
+        d = dt.date(2026, 12, 25)
+        svg_25 = rp.build_svg("ada-lovelace", "01_gemini", st, d, rp.ProfileConfig(quality=25))
+        svg_50 = rp.build_svg("ada-lovelace", "01_gemini", st, d, rp.ProfileConfig(quality=50))
+        svg_100 = rp.build_svg("ada-lovelace", "01_gemini", st, d, rp.ProfileConfig(quality=100))
+        b25, b50, b100 = len(svg_25.encode("utf-8")), len(svg_50.encode("utf-8")), len(svg_100.encode("utf-8"))
+        self.assertLess(b25, b50)
+        self.assertLess(b50, b100)
+        self.assertLess(b50, 5_242_880, "Default quality=50 must stay safely below GitHub Camo's 5 MiB ceiling")
+
+        sig_25 = rp.build_signature_svg("ada-lovelace", "01_gemini", st, d, rp.ProfileConfig(quality=25))
+        sig_50 = rp.build_signature_svg("ada-lovelace", "01_gemini", st, d, rp.ProfileConfig(quality=50))
+        sig_100 = rp.build_signature_svg("ada-lovelace", "01_gemini", st, d, rp.ProfileConfig(quality=100))
+        self.assertLess(len(sig_25.encode("utf-8")), len(sig_50.encode("utf-8")))
+        self.assertLess(len(sig_50.encode("utf-8")), len(sig_100.encode("utf-8")))
+
     def test_readme_lorem_ipsum_examples_valid_and_within_budget(self) -> None:
         import build_readme_examples as bre
 
@@ -1069,35 +1101,47 @@ class RenderProfileTests(unittest.TestCase):
         self.assertEqual(len(st["top_repos"]), 4)
         self.assertEqual(sum(w for _, w in st["languages"]), 1_000_000)
         self.assertEqual(cfg.character, "01_gemini")
+        self.assertEqual(cfg.quality, 25)
 
         p_svg_path = REPO_ROOT / "examples/01_gemini_profile.svg"
+        sig_svg_path = REPO_ROOT / "examples/01_gemini_signature.svg"
         s_svg_path = REPO_ROOT / "examples/01_gemini_signature_lite.svg"
         self.assertTrue(p_svg_path.is_file())
+        self.assertTrue(sig_svg_path.is_file())
         self.assertTrue(s_svg_path.is_file())
 
         p_bytes = p_svg_path.read_bytes()
+        sig_bytes = sig_svg_path.read_bytes()
         s_bytes = s_svg_path.read_bytes()
         self.assertLessEqual(len(p_bytes), 2_200_000)
         self.assertGreater(len(p_bytes), 1_000_000)
+        self.assertLessEqual(len(sig_bytes), 500_000)
+        self.assertGreater(len(sig_bytes), 200_000)
         self.assertLessEqual(len(s_bytes), 200_000)
 
         p_txt = p_bytes.decode("utf-8")
+        sig_txt = sig_bytes.decode("utf-8")
         s_txt = s_bytes.decode("utf-8")
         p_root = ET.fromstring(p_txt)
+        sig_root = ET.fromstring(sig_txt)
         s_root = ET.fromstring(s_txt)
         self.assertEqual(p_root.attrib["viewBox"], "0 0 1040 430")
+        self.assertEqual(sig_root.attrib["viewBox"], "0 0 680 180")
         self.assertEqual(s_root.attrib["viewBox"], "0 0 626 174")
         self.assertIn("lorem-ipsum // GitHub Profile", p_txt)
+        self.assertIn("lorem-ipsum // GitHub Signature", sig_txt)
         self.assertIn("lorem-ipsum // GitHub Identity Signature", s_txt)
         self.assertNotIn("<image", s_txt)
         home_lc = str(Path.home()).lower()
         for forbidden in ("dsssyc", home_lc):
             self.assertNotIn(forbidden, p_txt.lower())
+            self.assertNotIn(forbidden, sig_txt.lower())
             self.assertNotIn(forbidden, s_txt.lower())
 
         for readme_name in ("README.md", "README.en.md"):
             rd = (REPO_ROOT / readme_name).read_text(encoding="utf-8")
             self.assertIn("./examples/01_gemini_profile.svg", rd)
+            self.assertIn("./examples/01_gemini_signature.svg", rd)
             self.assertIn("./examples/01_gemini_signature_lite.svg", rd)
 
 

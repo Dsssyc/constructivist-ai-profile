@@ -19,8 +19,10 @@ import argparse
 import base64
 import dataclasses
 import datetime as dt
+import functools
 import hashlib
 import http.client
+import io
 import json
 import math
 import os
@@ -48,6 +50,124 @@ OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 DEFAULT_ROSTER = ("01_gemini",)
 ALL_VARIANTS = ("01_gemini",)
 N_PER_TRANS = 20
+MIN_QUALITY = 20
+MAX_QUALITY = 100
+DEFAULT_QUALITY = 50
+
+
+def validate_quality(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"quality must be an integer between {MIN_QUALITY} and {MAX_QUALITY}, got {val!r}")
+    if not (MIN_QUALITY <= val <= MAX_QUALITY):
+        raise ValueError(f"quality must be between {MIN_QUALITY} and {MAX_QUALITY}, got {val}")
+    return val
+
+
+def _lerp_knots(q: int, knots: tuple[tuple[int, float], ...]) -> float:
+    if q <= knots[0][0]:
+        return knots[0][1]
+    for (q0, v0), (q1, v1) in zip(knots, knots[1:]):
+        if q <= q1:
+            t = (q - q0) / float(q1 - q0)
+            return v0 + (v1 - v0) * t
+    return knots[-1][1]
+
+
+def _banner_raster_params(quality: int) -> tuple[float, int, int, float, int, int]:
+    """Return (hold_density, hold_q, hold_alpha_q, cel_density, cel_q, cel_alpha_q) for 1040x430 banner."""
+    hd = _lerp_knots(quality, ((20, 0.88), (25, 1.00), (50, 1.45), (99, 1.98)))
+    hq = round(_lerp_knots(quality, ((20, 62.0), (25, 66.0), (50, 76.0), (99, 88.0))))
+    haq = round(_lerp_knots(quality, ((20, 74.0), (25, 78.0), (50, 86.0), (99, 94.0))))
+    cd = _lerp_knots(quality, ((20, 0.58), (25, 0.66), (50, 1.15), (99, 1.75)))
+    cq = round(_lerp_knots(quality, ((20, 46.0), (25, 50.0), (50, 66.0), (99, 82.0))))
+    caq = round(_lerp_knots(quality, ((20, 60.0), (25, 65.0), (50, 78.0), (99, 90.0))))
+    return hd, hq, haq, cd, cq, caq
+
+
+def _sig_raster_params(quality: int) -> tuple[float, int, int, float, int, int]:
+    """Return (hold_density, hold_q, hold_alpha_q, cel_density, cel_q, cel_alpha_q) for 680x180 signature."""
+    hd = _lerp_knots(quality, ((20, 0.82), (25, 0.92), (50, 1.14), (99, 1.35)))
+    hq = round(_lerp_knots(quality, ((20, 60.0), (25, 64.0), (50, 74.0), (99, 84.0))))
+    haq = round(_lerp_knots(quality, ((20, 72.0), (25, 76.0), (50, 86.0), (99, 94.0))))
+    cd = _lerp_knots(quality, ((20, 0.56), (25, 0.64), (50, 0.78), (99, 0.87)))
+    cq = round(_lerp_knots(quality, ((20, 44.0), (25, 48.0), (50, 56.0), (99, 64.0))))
+    caq = round(_lerp_knots(quality, ((20, 58.0), (25, 62.0), (50, 68.0), (99, 76.0))))
+    return hd, hq, haq, cd, cq, caq
+
+
+@functools.lru_cache(maxsize=512)
+def _cached_webp_b64(
+    resolved_path: str,
+    mtime_ns: int,
+    target_w: int,
+    target_h: int,
+    q: int,
+    alpha_q: int,
+) -> str:
+    del mtime_ns  # Cache invalidation key when pre-baked assets are rebuilt
+    src_p = Path(resolved_path)
+    if target_w <= 0 or target_h <= 0:
+        return base64.b64encode(src_p.read_bytes()).decode("ascii")
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None  # type: ignore[assignment]
+    if Image is not None:
+        with Image.open(src_p) as im:
+            rgba = im.convert("RGBA")
+            tw = min(rgba.width, max(1, target_w))
+            th = min(rgba.height, max(1, target_h))
+            resized = rgba if (tw == rgba.width and th == rgba.height) else rgba.resize((tw, th), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            resized.save(buf, format="WEBP", quality=q, alpha_quality=alpha_q, method=4)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    cwebp = shutil.which("cwebp")
+    if cwebp is None:
+        raise RuntimeError("Pillow (`pip install pillow`) or `cwebp` CLI is required when quality < 100")
+    with tempfile.TemporaryDirectory() as td:
+        dst_p = Path(td) / "out.webp"
+        subprocess.run(
+            [
+                cwebp,
+                "-quiet",
+                "-resize",
+                str(max(1, target_w)),
+                str(max(1, target_h)),
+                "-q",
+                str(q),
+                "-alpha_q",
+                str(alpha_q),
+                "-af",
+                "-sns",
+                "85",
+                "-f",
+                "25",
+                "-sharp_yuv",
+                "-m",
+                "4",
+                str(src_p),
+                "-o",
+                str(dst_p),
+            ],
+            check=True,
+        )
+        return base64.b64encode(dst_p.read_bytes()).decode("ascii")
+
+
+def _encode_webp_batch(jobs: list[tuple[str, Path, int, int, int, int]]) -> dict[str, str]:
+    """Encode `(key, path, tw, th, q, alpha_q)` items in parallel threads using `_cached_webp_b64`."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(item: tuple[str, Path, int, int, int, int]) -> tuple[str, str]:
+        k, p, tw, th, q, aq = item
+        rp_s = str(p.resolve())
+        mt = p.stat().st_mtime_ns
+        return k, _cached_webp_b64(rp_s, mt, tw, th, q, aq)
+
+    if len(jobs) <= 2:
+        return dict(_one(it) for it in jobs)
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
+        return dict(ex.map(_one, jobs))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -101,6 +221,10 @@ class ProfileConfig:
     character: str = "01_gemini"
     roster: tuple[str, ...] = DEFAULT_ROSTER
     orgs: tuple[str, ...] = ()
+    quality: int = DEFAULT_QUALITY
+
+    def __post_init__(self) -> None:
+        validate_quality(self.quality)
 
 
 def load_profile_config(config_path: Path | None) -> ProfileConfig:
@@ -118,7 +242,7 @@ def load_profile_config(config_path: Path | None) -> ProfileConfig:
         return ProfileConfig()
 
     data = tomllib.loads(raw_toml)
-    allowed_keys = {"wordmark_svg", "ribbons", "character", "roster", "orgs"}
+    allowed_keys = {"wordmark_svg", "ribbons", "character", "roster", "orgs", "quality"}
     unknown = set(data.keys()) - allowed_keys
     if unknown:
         raise ValueError(f"Unknown keys in profile config: {sorted(unknown)}")
@@ -162,12 +286,15 @@ def load_profile_config(config_path: Path | None) -> ProfileConfig:
             raise ValueError(f"Invalid GitHub organization login in orgs: {org_s!r}")
         orgs_list.append(org_s)
 
+    quality = validate_quality(data["quality"]) if "quality" in data else DEFAULT_QUALITY
+
     return ProfileConfig(
         wordmark_svg_content=wm_content,
         ribbons=ribbons_pair,
         character=character,
         roster=roster,
         orgs=tuple(orgs_list),
+        quality=quality,
     )
 
 
@@ -1938,13 +2065,6 @@ def build_svg(
         candidate_texts.append(str(r.get("description") or ""))
     ge.ensure_unicode_glyphs(candidate_texts)
 
-    b64_hold = {
-        "p1": base64.b64encode((hdir / "p1.webp").read_bytes()).decode("ascii"),
-        "p2": base64.b64encode((hdir / "p2_body.webp").read_bytes()).decode("ascii"),
-        "p3": base64.b64encode((hdir / "p3.webp").read_bytes()).decode("ascii"),
-    }
-    b64_crystal = base64.b64encode((hdir / "p2_crystal.webp").read_bytes()).decode("ascii")
-
     cel_dir = cdir / "cels"
     meta_path = cel_dir / "meta.json"
     cels_meta: dict[str, list[int]] = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
@@ -1970,7 +2090,6 @@ def build_svg(
     idles_meta = _load_idles_meta(cdir) if static_plate is None else None
     idle_boxes: dict[str, list[int]] = {}
     idle_keys: list[str] = []
-    b64_idle: dict[str, str] = {}
     if idles_meta is not None:
         raw_boxes = idles_meta.get("boxes") or {}
         for ik, box in raw_boxes.items():
@@ -1979,16 +2098,47 @@ def build_svg(
                 continue
             idle_boxes[ik] = [int(v) for v in box]
             idle_keys.append(ik)
-            b64_idle[ik] = base64.b64encode(p_idle.read_bytes()).decode("ascii")
 
     vid_keys: list[str] = []
-    b64_vid: dict[str, str] = {}
     if static_plate is None:
         for v_idx in (1, 2, 3):
             for c_idx in range(n_by_act[v_idx]):
-                vk = f"v{v_idx}_{c_idx:02d}"
-                vid_keys.append(vk)
-                b64_vid[vk] = base64.b64encode((cel_dir / f"{vk}.webp").read_bytes()).decode("ascii")
+                vid_keys.append(f"v{v_idx}_{c_idx:02d}")
+
+    q_val = validate_quality(cfg.quality)
+    if q_val >= MAX_QUALITY:
+        hold_tw = hold_th = hq = haq = cq = caq = 0
+        hd = cd = 0.0
+    else:
+        hd, hq, haq, cd, cq, caq = _banner_raster_params(q_val)
+        k_hold = max(1, round((1536.0 * 0.44 * hd) / 3.0))
+        hold_tw, hold_th = 3 * k_hold, 2 * k_hold
+
+    jobs: list[tuple[str, Path, int, int, int, int]] = [
+        ("hold:p1", hdir / "p1.webp", hold_tw, hold_th, hq, haq),
+        ("hold:p2", hdir / "p2_body.webp", hold_tw, hold_th, hq, haq),
+        ("hold:p3", hdir / "p3.webp", hold_tw, hold_th, hq, haq),
+        ("hold:crystal", hdir / "p2_crystal.webp", hold_tw, hold_th, hq, haq),
+    ]
+    for ik in idle_keys:
+        bw_i, bh_i = idle_boxes[ik][2], idle_boxes[ik][3]
+        tw_i = 0 if q_val >= MAX_QUALITY else max(1, round(bw_i * hd))
+        th_i = 0 if q_val >= MAX_QUALITY else max(1, round(bh_i * hd))
+        jobs.append((f"idle:{ik}", idles_dir / f"{ik}.webp", tw_i, th_i, hq, haq))
+    for vk in vid_keys:
+        if vk in cels_meta:
+            bw_c, bh_c = cels_meta[vk][2], cels_meta[vk][3]
+        else:
+            bw_c, bh_c = 1040, 430
+        tw_c = 0 if q_val >= MAX_QUALITY else max(1, round(bw_c * cd))
+        th_c = 0 if q_val >= MAX_QUALITY else max(1, round(bh_c * cd))
+        jobs.append((f"vid:{vk}", cel_dir / f"{vk}.webp", tw_c, th_c, cq, caq))
+
+    encoded = _encode_webp_batch(jobs)
+    b64_hold = {k: encoded[f"hold:{k}"] for k in ("p1", "p2", "p3")}
+    b64_crystal = encoded["hold:crystal"]
+    b64_idle = {ik: encoded[f"idle:{ik}"] for ik in idle_keys}
+    b64_vid = {vk: encoded[f"vid:{vk}"] for vk in vid_keys}
 
     # Keep the first two cuts at 84 ticks. Give the longer return up to four
     # ticks per cel, borrowing time from the Act III hold within the same cycle.
@@ -2642,17 +2792,16 @@ def _sig_build_header(
         for rb in rbricks:
             cur = _word(cur, rb, dock3_r)
 
-    # Six geometric debris particles ride the persistent top header (always present, never opacity-faded).
+    # Six geometric debris particles ride the persistent top header, bursting outward on transitions and resting at scale(0).
     dust_shapes = ("M0-3 2 0 0 3-2 0Z", "M0-4 1-1 4 0 1 1 0 4-1 1-4 0-1-1Z", "M-3 1l2-3h4L2 1Z")
     dust_cols = (theme.accent, theme.accent_alt, theme.stage_light)
     if parts:
         picks = [min(len(parts) - 1, round(k * (len(parts) - 1) / 5.0)) for k in range(6)]
         for k, idx in enumerate(picks):
             p = parts[idx]
-            ox = -1.5 + (k % 3) * 1.5
-            oy = -3.0 + (k % 4) * 1.5
+            ang = (-158 if k % 2 else -36) + (k * 43) % 55
             dust = (
-                f'<g transform="translate({p.x + ox:.1f} {p.y + oy:.1f})">'
+                f'<g transform="translate({p.x:.1f} {p.y:.1f}) rotate({ang})">'
                 f'<path class="dust" fill="{dust_cols[k % 3]}" d="{dust_shapes[k % 3]}"/></g>'
             )
             parts[idx] = dataclasses.replace(p, svg=p.svg + dust)
@@ -3371,6 +3520,9 @@ def build_signature_svg(
     )
     safe_owner = owner.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+    q_sig = validate_quality(cfg.quality)
+    shd, shq, shaq, scd, scq, scaq = (0.0, 0, 0, 0.0, 0, 0) if q_sig >= MAX_QUALITY else _sig_raster_params(q_sig)
+
     # Static single-act pose mode: zero @keyframes, only the active act stage + blocks + hold layer.
     if pose_override in (1, 2, 3):
         act_idx = pose_override
@@ -3379,13 +3531,20 @@ def build_signature_svg(
         char_use_parts: list[str] = []
         hk = {1: "s1", 2: "s2_body", 3: "s3"}[act_idx]
         bx, by, bw, bh = sig_meta[hk]
-        b64_h = base64.b64encode((sig_dir / f"{hk}.webp").read_bytes()).decode("ascii")
-        char_defs.append(f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_h}"/>')
+        tw_h = 0 if q_sig >= MAX_QUALITY else max(1, round(bw * shd))
+        th_h = 0 if q_sig >= MAX_QUALITY else max(1, round(bh * shd))
+        st_jobs = [(hk, sig_dir / f"{hk}.webp", tw_h, th_h, shq, shaq)]
+        if act_idx == 2:
+            cx, cy, cw_c, ch_c = sig_meta["s2_crystal"]
+            tw_cr = 0 if q_sig >= MAX_QUALITY else max(1, round(cw_c * shd))
+            th_cr = 0 if q_sig >= MAX_QUALITY else max(1, round(ch_c * shd))
+            st_jobs.append(("s2_crystal", sig_dir / "s2_crystal.webp", tw_cr, th_cr, shq, shaq))
+        st_enc = _encode_webp_batch(st_jobs)
+        char_defs.append(f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{st_enc[hk]}"/>')
         char_use_parts.append(f'<use href="#sig_{hk}"/>')
         if act_idx == 2:
             cx, cy, cw_c, ch_c = sig_meta["s2_crystal"]
-            b64_cr = base64.b64encode((sig_dir / "s2_crystal.webp").read_bytes()).decode("ascii")
-            char_defs.append(f'<image id="sig_s2_crystal" x="{cx}" y="{cy}" width="{cw_c}" height="{ch_c}" href="data:image/webp;base64,{b64_cr}"/>')
+            char_defs.append(f'<image id="sig_s2_crystal" x="{cx}" y="{cy}" width="{cw_c}" height="{ch_c}" href="data:image/webp;base64,{st_enc["s2_crystal"]}"/>')
             char_use_parts.append('<use href="#sig_s2_crystal"/>')
         header_static = []
         for i, p in enumerate(header_parts):
@@ -3398,8 +3557,9 @@ def build_signature_svg(
         static_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 180" width="680" height="180" role="img" aria-labelledby="sigTitle sigDesc">
   <title id="sigTitle">{safe_owner} // GitHub Signature</title>
   <desc id="sigDesc">Constructivist GitHub signature card for {safe_owner} (680x180): 1-year contributions, featured repositories, language spectrum, and global metrics.</desc>
-  <style>
+    <style>
 {theme_css}
+    .dust {{ transform: scale(0); }}
   </style>
   <defs>
     {clips_defs}
@@ -3448,23 +3608,35 @@ def build_signature_svg(
             if sk_i in sig_meta:
                 sig_idle_keys.append(sk_i)
 
+    sv_keys: list[str] = [f"sv{v_idx}_{c_idx:02d}" for v_idx in (1, 2, 3) for c_idx in range(n_sig_trans)]
+    sig_jobs: list[tuple[str, Path, int, int, int, int]] = []
+    for hk in ("s1", "s2_body", "s2_crystal", "s3"):
+        _, _, bw_s, bh_s = sig_meta[hk]
+        tw_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bw_s * shd))
+        th_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bh_s * shd))
+        sig_jobs.append((hk, sig_dir / f"{hk}.webp", tw_s, th_s, shq, shaq))
+    for sk in sv_keys:
+        _, _, bw_s, bh_s = sig_meta[sk]
+        tw_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bw_s * scd))
+        th_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bh_s * scd))
+        sig_jobs.append((sk, sig_dir / f"{sk}.webp", tw_s, th_s, scq, scaq))
+    for sk in sig_idle_keys:
+        _, _, bw_s, bh_s = sig_meta[sk]
+        tw_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bw_s * shd))
+        th_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bh_s * shd))
+        sig_jobs.append((sk, sig_dir / f"{sk}.webp", tw_s, th_s, shq, shaq))
+    sig_enc = _encode_webp_batch(sig_jobs)
+
     defs_imgs: list[str] = []
     for hk in ("s1", "s2_body", "s2_crystal", "s3"):
         bx, by, bw, bh = sig_meta[hk]
-        b64_h = base64.b64encode((sig_dir / f"{hk}.webp").read_bytes()).decode("ascii")
-        defs_imgs.append(f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_h}"/>')
-    sv_keys: list[str] = []
-    for v_idx in (1, 2, 3):
-        for c_idx in range(n_sig_trans):
-            sk = f"sv{v_idx}_{c_idx:02d}"
-            sv_keys.append(sk)
-            bx, by, bw, bh = sig_meta[sk]
-            b64_c = base64.b64encode((sig_dir / f"{sk}.webp").read_bytes()).decode("ascii")
-            defs_imgs.append(f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_c}"/>')
+        defs_imgs.append(f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{sig_enc[hk]}"/>')
+    for sk in sv_keys:
+        bx, by, bw, bh = sig_meta[sk]
+        defs_imgs.append(f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{sig_enc[sk]}"/>')
     for sk in sig_idle_keys:
         bx, by, bw, bh = sig_meta[sk]
-        b64_i = base64.b64encode((sig_dir / f"{sk}.webp").read_bytes()).decode("ascii")
-        defs_imgs.append(f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_i}"/>')
+        defs_imgs.append(f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{sig_enc[sk]}"/>')
 
     hold_vis_spans: dict[int, list[tuple[float, float]]] = {
         1: [(0.0, float(t1_base)), (float(t3_end), float(total_ticks))],
@@ -3522,16 +3694,16 @@ def build_signature_svg(
         "63.5%,100%{opacity:0;transform:translate(4px,-4px)}"
     )
     dust_kf = (
-        "0%{transform:translate(0px,0px) rotate(0deg) scale(.85)}"
-        "28%{transform:translate(-2px,1px) rotate(70deg) scale(1)}"
-        "30%{transform:translate(7px,-3px) rotate(155deg) scale(1.12)}"
-        "33%{transform:translate(3px,1px) rotate(235deg) scale(.86)}"
-        "62%{transform:translate(-2px,-1px) rotate(300deg) scale(1)}"
-        "64%{transform:translate(6px,-2px) rotate(380deg) scale(1.1)}"
-        "67%{transform:translate(2px,1px) rotate(450deg) scale(.85)}"
-        "95%{transform:translate(0px,1px) rotate(560deg) scale(1)}"
-        "97%{transform:translate(-5px,-2px) rotate(635deg) scale(1.1)}"
-        "100%{transform:translate(0px,0px) rotate(720deg) scale(.85)}"
+        "0%,28%{transform:scale(0)}"
+        "29.6%{transform:translate(14px,2px) rotate(56deg) scale(1.08)}"
+        "31.6%{transform:translate(22px,-5px) rotate(132deg) scale(.82)}"
+        "33.5%,61.3%{transform:scale(0)}"
+        "62.9%{transform:translate(14px,2px) rotate(56deg) scale(1.08)}"
+        "64.9%{transform:translate(22px,-5px) rotate(132deg) scale(.82)}"
+        "66.8%,94.6%{transform:scale(0)}"
+        "96.2%{transform:translate(14px,2px) rotate(56deg) scale(1.08)}"
+        "98.2%{transform:translate(22px,-5px) rotate(132deg) scale(.82)}"
+        "99.8%,100%{transform:scale(0)}"
     )
 
     sig_top_css = f"""
@@ -3551,7 +3723,7 @@ def build_signature_svg(
     .sig-bg {{ transform-box: fill-box; clip-path: {hidden_poly}; }}
     .sig-bg1 {{ clip-path: {full_poly}; }}
     .sig-crystal2 {{ opacity: 0; transform: translate(4px,-4px); }}
-    .dust {{ transform-box: fill-box; transform-origin: center; }}
+    .dust {{ transform-box: fill-box; transform-origin: center; transform: scale(0); }}
     .sig-char-popout {{ filter: drop-shadow(-2.2px 2.2px 0px rgba(17, 16, 36, 0.22)); }}
 """
 
@@ -4813,6 +4985,12 @@ def main() -> None:
         help="Color theme for --signature-output / --identity-signature-output: 'auto' (prefers-color-scheme), 'light', or 'dark'",
     )
     ap.add_argument("--signature-pose", type=int, choices=(1, 2, 3), default=None, help="Optional pose override (1..3) for signature")
+    ap.add_argument(
+        "--quality",
+        type=int,
+        default=None,
+        help="Embedded character raster quality tier 20..100 (default: profile.toml quality or 50; 100 = raw 2K)",
+    )
     args = ap.parse_args()
 
     has_any_output = bool(
@@ -4833,6 +5011,8 @@ def main() -> None:
         raise SystemExit(f"Invalid or missing GitHub --owner / GITHUB_REPOSITORY_OWNER: {owner!r}")
 
     cfg = load_profile_config(args.config)
+    if args.quality is not None:
+        cfg = dataclasses.replace(cfg, quality=validate_quality(args.quality))
     sync_date = dt.date.fromisoformat(args.date) if args.date else dt.datetime.now(TZ_UTC).date()
     variant_id = select_variant(cfg, owner, sync_date, args.character)
 
