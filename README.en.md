@@ -6,6 +6,18 @@ A Neo-Constructivist 3-plate cyclic animated SVG generator and GitHub Action for
 
 Adapted from the AI-personification character designs by [ZipZipPipe (`lmy414/ai-chan-sheets`)](https://github.com/lmy414/ai-chan-sheets), currently shipping **`01_gemini`**. Outputs a single self-contained SVG (compatible with GitHub's `<img>` CSP sandbox with zero external scripts or web fonts) cycling across three telemetry plates: full-year contribution calendar, featured source repositories, and byte-weighted language spectrum with global metrics.
 
+## Preview (`01_gemini` · Lorem Ipsum Sample Data)
+
+<p align="center">
+  <img src="./examples/01_gemini_profile.svg" width="100%" alt="01_gemini Constructivist Profile Showcase (Lorem Ipsum)" />
+</p>
+
+<p align="center">
+  <img src="./examples/01_gemini_signature_lite.svg" width="626" alt="01_gemini Forum Identity Signature Showcase (Lorem Ipsum)" />
+</p>
+
+> Shown above with synthetic `lorem-ipsum` telemetry and README-compressed character rasters (all 78 animation frames and pure vector typography preserved at ~1.9 MiB); the GitHub Action outputs full-resolution 2K character layers by default.
+
 ## Quick Start (GitHub Action)
 
 Create `.github/workflows/profile.yml` in your `<username>/<username>` repository:
@@ -92,6 +104,7 @@ character = "01_gemini"
 
 ```bash
 python3 scripts/render_profile.py --owner octocat --output dist/profile.svg
+python3 scripts/build_readme_examples.py
 python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
