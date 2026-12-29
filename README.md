@@ -33,31 +33,45 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Read remote output branch lease
+        id: output_lease
+        run: |
+          set -euo pipefail
+          remote_line="$(git ls-remote --heads origin refs/heads/output)"
+          printf 'expected_sha=%s\n' "${remote_line%%[[:space:]]*}" >> "${GITHUB_OUTPUT}"
+
       - uses: Dsssyc/constructivist-ai-profile@main
         with:
-          output: assets/constructivist_profile.svg
+          output: ${{ runner.temp }}/constructivist_profile.svg
           # config: profile.toml
           # signature_output: dist/signature.svg,dist/signature.png # 可选：680x180 论坛三幕破框动态 SVG 签名（自动明暗双主题）与静态快照
           # signature_dark_output: dist/signature-dark.svg          # 可选：固定暗色版动态 SVG 签名
           # identity_signature_output: dist/signature-lite.svg      # 可选：<=200 KB 无动态数据 2.5D 三幕破框身份签名 SVG（626x174，零 <image> 标签，兼容论坛上传清洗）
           # identity_signature_dark_output: dist/signature-lite-dark.svg
 
-      - name: Commit updated SVG
+      - name: Publish SVG to parentless output branch
+        env:
+          EXPECTED_SHA: ${{ steps.output_lease.outputs.expected_sha }}
+          SVG_PATH: ${{ runner.temp }}/constructivist_profile.svg
         run: |
-          if [[ -n "$(git status --porcelain -- assets/constructivist_profile.svg)" ]]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add assets/constructivist_profile.svg
-            git commit -m "chore: update constructivist profile [skip ci]"
-            git push
-          fi
+          set -euo pipefail
+          blob_sha="$(git hash-object -w "${SVG_PATH}")"
+          tree_sha="$(printf '100644 blob %s\tconstructivist_profile.svg\n' "${blob_sha}" | git mktree)"
+          commit_sha="$(
+            GIT_AUTHOR_NAME="github-actions[bot]" \
+            GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            GIT_COMMITTER_NAME="github-actions[bot]" \
+            GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            git commit-tree "${tree_sha}" -m "chore: publish constructivist profile"
+          )"
+          git push --force-with-lease="refs/heads/output:${EXPECTED_SHA}" origin "${commit_sha}:refs/heads/output"
 ```
 
-在 `README.md` 中引用：
+在 `README.md` 中引用（将 `<username>` 替换为你的 GitHub 用户名；单提交无父 `output` 分支让 `main` 分支保持零生成物、零机器人刷屏）：
 
 ```markdown
 <p align="center">
-  <img src="./assets/constructivist_profile.svg" width="100%" alt="Constructivist Profile" />
+  <img src="https://raw.githubusercontent.com/<username>/<username>/output/constructivist_profile.svg" width="100%" alt="Constructivist Profile" />
 </p>
 ```
 

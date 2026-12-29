@@ -33,31 +33,45 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Read remote output branch lease
+        id: output_lease
+        run: |
+          set -euo pipefail
+          remote_line="$(git ls-remote --heads origin refs/heads/output)"
+          printf 'expected_sha=%s\n' "${remote_line%%[[:space:]]*}" >> "${GITHUB_OUTPUT}"
+
       - uses: Dsssyc/constructivist-ai-profile@main
         with:
-          output: assets/constructivist_profile.svg
+          output: ${{ runner.temp }}/constructivist_profile.svg
           # config: profile.toml
           # signature_output: dist/signature.svg,dist/signature.png # Optional: 680x180 3-act pop-out animated signature SVG (auto light/dark) & static snapshot
           # signature_dark_output: dist/signature-dark.svg          # Optional: always-dark animated signature SVG
           # identity_signature_output: dist/signature-lite.svg      # Optional: <=200 KB (626x174, zero <image> tags) evergreen 2.5D 3-act animated identity signature
           # identity_signature_dark_output: dist/signature-lite-dark.svg
 
-      - name: Commit updated SVG
+      - name: Publish SVG to parentless output branch
+        env:
+          EXPECTED_SHA: ${{ steps.output_lease.outputs.expected_sha }}
+          SVG_PATH: ${{ runner.temp }}/constructivist_profile.svg
         run: |
-          if [[ -n "$(git status --porcelain -- assets/constructivist_profile.svg)" ]]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add assets/constructivist_profile.svg
-            git commit -m "chore: update constructivist profile [skip ci]"
-            git push
-          fi
+          set -euo pipefail
+          blob_sha="$(git hash-object -w "${SVG_PATH}")"
+          tree_sha="$(printf '100644 blob %s\tconstructivist_profile.svg\n' "${blob_sha}" | git mktree)"
+          commit_sha="$(
+            GIT_AUTHOR_NAME="github-actions[bot]" \
+            GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            GIT_COMMITTER_NAME="github-actions[bot]" \
+            GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            git commit-tree "${tree_sha}" -m "chore: publish constructivist profile"
+          )"
+          git push --force-with-lease="refs/heads/output:${EXPECTED_SHA}" origin "${commit_sha}:refs/heads/output"
 ```
 
-Embed in `README.md`:
+Embed in `README.md` (replace `<username>` with your GitHub handle; publishing to a single-commit parentless `output` branch keeps `main` free of generated blobs and daily bot commits):
 
 ```markdown
 <p align="center">
-  <img src="./assets/constructivist_profile.svg" width="100%" alt="Constructivist Profile" />
+  <img src="https://raw.githubusercontent.com/<username>/<username>/output/constructivist_profile.svg" width="100%" alt="Constructivist Profile" />
 </p>
 ```
 
