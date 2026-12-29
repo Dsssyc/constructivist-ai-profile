@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
+import math
 import re
 import sys
 import tempfile
@@ -85,7 +87,7 @@ class RenderProfileTests(unittest.TestCase):
         self.assertEqual(root.attrib["viewBox"], "0 0 680 180")
         self.assertLessEqual(int(root.attrib["width"]), 700)
         self.assertLessEqual(int(root.attrib["height"]), 220)
-        # Tier-B 3-act Follow-Cam animated SVG + auto/dark theme invariants
+        # 3-act full-card roaming animated SVG + auto/dark theme invariants
         self.assertIn("@keyframes", anim_svg)
         self.assertIn("prefers-reduced-motion", anim_svg)
         self.assertIn("prefers-color-scheme: dark", anim_svg)
@@ -101,6 +103,86 @@ class RenderProfileTests(unittest.TestCase):
         self.assertNotIn("CAM 0", anim_svg)
         self.assertNotIn("OPERATOR", anim_svg)
         self.assertLess(len(anim_svg.encode("utf-8")), 800_000)
+        # Full-card 2.5D geometry: inner frame x=14..666 y=18..178.5, pop-out clip 0..680 x 0..178.5.
+        self.assertIn('<rect x="14.0" y="18.0" width="652.0" height="160.5" rx="3"/>', anim_svg)
+        self.assertIn('<clipPath id="sigPopClip"><rect x="0" y="0" width="680" height="178.5"/></clipPath>', anim_svg)
+        self.assertNotIn("sigStageClip", anim_svg)
+        self.assertNotIn("sigD1", anim_svg, "legacy right-bay drawer slide must be removed")
+        origin_nodes = root.findall('.//*[@transform-origin]')
+        self.assertTrue(55 <= len(origin_nodes) <= 85, f"particle/data node count {len(origin_nodes)} outside 55..85")
+        bobjs = ET.fromstring(anim_svg)
+        h_ids = sorted({m.group(1) for el in bobjs.iter() if (m := re.match(r"^h(\d+)$", el.get("class") or ""))})
+        b_ids = sorted({m.group(1) for el in bobjs.iter() if (m := re.match(r"^b(\d+)$", el.get("class") or ""))})
+        # 12 single-char wordmark blocks + 8 ribbon bricks (lead band + 1 word brick per side, 2 rows; no end cap).
+        self.assertEqual(len(h_ids), 20, "default owner: 12 single-char wordmark + 8 compact ribbon bricks")
+        self.assertEqual(len(b_ids), 42, "Act I 19 + Act II 11 + Act III 12 modular blocks")
+        self.assertEqual(len(root.findall('.//*[@class="dust"]')), 6)
+        style_els = [el for el in bobjs if el.tag.endswith("style")]
+        top_css_stage = style_els[0].text or ""
+        boot_css_stage = style_els[-1].text or ""
+        self.assertNotIn("animation:", top_css_stage)
+        kf_tracks = {
+            m.group(1): m.group(2)
+            for m in re.finditer(r"@keyframes\s+([A-Za-z0-9_-]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}", top_css_stage)
+        }
+        for idx in list(h_ids) + list(b_ids):
+            nm = ("h" if idx in h_ids else "b") + idx
+            self.assertIn(nm, kf_tracks)
+            track = kf_tracks[nm]
+            if nm.startswith("h"):
+                self.assertNotIn("opacity", track, "persistent top header must never fade with opacity")
+            mats = [list(map(float, x.split(","))) for x in re.findall(r"matrix\(([^)]+)\)", track)]
+            self.assertTrue(any(abs(m[1]) > .01 and abs(m[5]) > 5 for m in mats), f"{nm}: missing 2D capsule deflection")
+            for a, b, c, d, _e, _f in mats:
+                self.assertAlmostEqual(a * d - b * c, 1.0, delta=.005, msg=f"{nm}: non area-preserving matrix")
+        # Header remains opacity-1 and dust never fades.
+        self.assertIn(".sig-char-popout", top_css_stage)
+        self.assertNotIn("opacity", kf_tracks["sigDust"])
+        # Persistent header rides the pop-out clip ABOVE the frame line (card < header < character), so
+        # skyline crossings are 2.5D fly-overs instead of glyphs cut by the inner card frame.
+        self.assertIn('<g class="sig-header-popout" clip-path="url(#sigPopClip)">', anim_svg)
+        groups = [el for el in root.iter() if el.get("clip-path") in ("url(#sigPopClip)", "url(#sigCardClip)")]
+        self.assertEqual([g.get("class") for g in groups], [None, "sig-header-popout", "sig-char-popout"])
+        g_tag = "{http://www.w3.org/2000/svg}g"
+        self.assertEqual(len(groups[1].findall(g_tag)), 20)
+        card_cls = [el.get("class") or "" for el in groups[0].iter(g_tag)]
+        self.assertFalse(any(c.startswith("h") for c in card_cls), "header ink must leave the card clip")
+        self.assertEqual(sum(c.startswith("b") for c in card_cls), 42, "all 42 modular data blocks stay inside the card clip")
+        # Act I stage divider sits +14 px right of the narrowed data bay (x=26..398).
+        self.assertIn('<polygon points="434,18 440,18 418,178.5 412,178.5" fill="' + rp.THEMES["01_gemini"].accent + '"/>', anim_svg)
+        self.assertIn('<polygon points="438,18 666,18 666,178.5 416,178.5"', anim_svg)
+        # Act I data blocks visible/rest at cycle start/end; Act II/III hidden at loop seam.
+        for i in range(0, 19):
+            tr = kf_tracks[f"b{i}"]
+            self.assertIn("0%", tr.split("{", 1)[0])
+            self.assertIn("translate(0px);opacity:1", tr)
+            self.assertTrue(tr.rstrip().endswith("transform:translate(0px);opacity:1}"))
+        for i in range(19, 42):
+            tr = kf_tracks[f"b{i}"]
+            self.assertTrue(tr.startswith("0%{transform:translate(0px);opacity:0}"))
+            self.assertTrue(tr.rstrip().endswith("transform:translate(0px);opacity:0}"))
+        def first_matrix_pct(track: str) -> float:
+            for stop_m in re.finditer(r"([\d.,%]+)\{([^}]*)\}", track):
+                if "matrix(" in stop_m.group(2):
+                    return float(stop_m.group(1).split(",")[0].rstrip("%"))
+            raise AssertionError("no matrix stop")
+        # Wavefront arrives from the right: rightmost heat cluster scatters before leftmost; PEAK is hit early.
+        self.assertLess(first_matrix_pct(kf_tracks["b13"]), first_matrix_pct(kf_tracks["b2"]))
+        self.assertLess(first_matrix_pct(kf_tracks["b16"]), first_matrix_pct(kf_tracks["b2"]))
+        # Act II modular blocks hold seamlessly >= 2.7 s (20% of 13.5 s cycle) at exact 0 px.
+        for i in range(19, 30):
+            tr = kf_tracks[f"b{i}"]
+            found = False
+            for stop_m in re.finditer(r"([\d.,%]+)\{transform:translate\(0px\);opacity:1\}", tr):
+                pcts = [float(x.rstrip("%")) for x in stop_m.group(1).split(",")]
+                if len(pcts) >= 2 and (pcts[-1] - pcts[0]) * 13500.0 / 100.0 >= 2700.0:
+                    found = True
+                    break
+            self.assertTrue(found, f"b{i}: Act II dwell shorter than 2.7 s")
+        # Stage backgrounds wipe between acts; crystal only present in Act II.
+        for nm in ("sigBgWipe1", "sigBgWipe2", "sigBgWipe3", "sigCrystal2"):
+            self.assertIn(nm, kf_tracks)
+        self.assertIn(".sig-bg2", boot_css_stage)
 
         dark_svg = rp.build_signature_svg("ada-lovelace", "01_gemini", st, dt.date(2026, 12, 26), cfg, signature_theme="dark")
         ET.fromstring(dark_svg)
@@ -118,7 +200,14 @@ class RenderProfileTests(unittest.TestCase):
             self.assertNotIn("sig_s1_i0", s_static)
             self.assertNotIn("svis_s2_i2", s_static)
             self.assertNotIn("svis_s3_i2", s_static)
+            self.assertNotIn("sigD1", s_static)
             self.assertLess(len(s_static.encode("utf-8")), 150_000)
+            st_root = ET.fromstring(s_static)
+            self.assertEqual(len(st_root.findall('.//*[@transform-origin]')), 0)
+            st_h = sum(1 for el in st_root.iter() if re.match(r"^h\d+$", el.get("class") or ""))
+            st_b = sum(1 for el in st_root.iter() if re.match(r"^b\d+$", el.get("class") or ""))
+            self.assertEqual(st_h, 20)
+            self.assertEqual(st_b, {1: 19, 2: 11, 3: 12}[p_idx])
 
         # Boundary guard: .gif extension MUST be rejected; .svg and raster snapshots succeed
         with tempfile.TemporaryDirectory() as td:
@@ -330,8 +419,9 @@ class RenderProfileTests(unittest.TestCase):
         compact = rp.build_identity_signature_svg(handle, "01_gemini", rp.ProfileConfig())
         mark = ET.fromstring(compact).find('.//*[@class="mark"]')
         assert mark is not None
-        self.assertTrue(6 <= len(mark) <= 10)
+        self.assertTrue(6 <= len(mark) <= 12)
         self.assertEqual(len(mark.findall(".//{*}use")), len(handle), "a long handle must not be ellipsized")
+        self.assertLessEqual(len(compact.encode()), 197_500)
         self.assertLessEqual(len(compact.encode()), 200_000)
 
     def test_shift_svg_path_preserves_cubic_bezier_c_commands(self) -> None:
@@ -575,7 +665,8 @@ class RenderProfileTests(unittest.TestCase):
         assert_survives_discourse_clean_svg(id_svg)
         size_bytes = len(id_svg.encode("utf-8"))
         # Nine unsplit hold/idle tiles and twelve roaming cels share this budget with the type.
-        self.assertLessEqual(size_bytes, 200_000, f"Identity signature exceeds 200 KB ceiling: {size_bytes:,} bytes")
+        self.assertLessEqual(size_bytes, 197_500, f"Identity signature exceeds raw 197.5 KB ceiling: {size_bytes:,} bytes")
+        self.assertLessEqual(size_bytes, 200_000)
         # Full 3-act character animation retained via Discourse-safe root-<svg> multi-layer CSS background strips (zero <image> tags!)
         self.assertEqual(
             rp._round_svg_d("M4.1 -70H19.8V-40.5H49.7Z", 0),
@@ -585,11 +676,18 @@ class RenderProfileTests(unittest.TestCase):
         self.assertIn("@keyframes sig_bg", id_svg)
         self.assertNotIn("sigWing", id_svg)
         bodies = root.findall('.//*[@transform-origin]')
-        self.assertTrue(6 <= sum(el.attrib["class"].startswith("g") for el in bodies) <= 10)
-        self.assertEqual(sum(el.attrib["class"].startswith("r") for el in bodies), 4)
-        self.assertEqual(sum(el.attrib["class"].startswith("t") for el in bodies), 4)
+        g_bodies = [el for el in bodies if el.attrib["class"].startswith("g")]
+        r_bodies = [el for el in bodies if el.attrib["class"].startswith("r")]
+        self.assertEqual(len(g_bodies), len("ada-lovelace"), "<=12 char handle -> one particle block per character")
+        self.assertTrue(10 <= len(r_bodies) <= 14, "ribbon word bricks must be modular 10..14 particles")
+        self.assertFalse(any(el.attrib["class"].startswith("t") for el in bodies))
         self.assertTrue(8 <= len(root.findall('.//*[@class="dust"]')) <= 14)
-        launches = []
+        mark_el = root.find('.//*[@class="mark"]')
+        assert mark_el is not None
+        self.assertEqual(len(mark_el), 12)
+        self.assertEqual(len(mark_el.findall(".//{*}use")), len("ada-lovelace"))
+        unique_mats = set()
+        ripple_by_act = {0: 0, 1: 0, 2: 0}
         for body in bodies:
             name = body.attrib["class"]
             motion = re.search(rf"@keyframes {name}\{{((?:[^{{}}]|\{{[^{{}}]*\}})*)\}}", root[0].text or "")
@@ -598,17 +696,42 @@ class RenderProfileTests(unittest.TestCase):
             track = motion.group(1)
             self.assertNotIn("opacity", track)
             self.assertIn(f".{name}{{animation:{name} ", root[-1].text or "")
-            if name.startswith("g"):
-                launches.append(float(track.split("%")[0]))
+            stops = re.findall(r"([\d.,%]+)\{transform:([^}]+)\}", track)
+            self.assertGreaterEqual(len(stops), 8)
+            first_pcts, first_tf = stops[0]
+            last_pcts, last_tf = stops[-1]
+            self.assertEqual(first_pcts.split(",")[0], "0%")
+            self.assertEqual(first_tf, "translate(0px)", "frame start must close at exact 0.0 px")
+            self.assertEqual(last_pcts.split(",")[-1], "100%")
+            self.assertEqual(last_tf, "translate(0px)", "frame end must close at exact 0.0 px")
             matrices = [list(map(float, m.split(","))) for m in re.findall(r"matrix\(([^)]+)\)", track)]
             self.assertTrue(any(abs(b) > .01 and abs(y) > 5 for _, b, _, _, _, y in matrices))
+            self.assertGreaterEqual(len({tuple(round(v, 2) for v in m[:4]) for m in matrices}), 2,
+                                    "different heights/lanes must receive distinct 2D streamline deformations")
             for a, b, c, d, _, _ in matrices:
-                self.assertAlmostEqual(a * d - b * c, 1.0, delta=.02, msg="squash and stretch must conserve area")
-            holds = re.findall(r"([\d.]+)%,([\d.]+)%\{transform:translate\([^)]+\)\}", track)
-            self.assertEqual(len(holds), 2)
-            for start, end in holds:
-                self.assertGreaterEqual((float(end) - float(start)) * 90, 2000, "keep two seconds of still reading time")
-        self.assertTrue(all(a > b for a, b in zip(launches, launches[1:])), "the incoming pounce reaches the right edge first")
+                self.assertAlmostEqual(a * d - b * c, 1.0, delta=.005, msg="squash and stretch must conserve area")
+                unique_mats.add((round(a, 3), round(b, 3), round(c, 3), round(d, 3)))
+            long_still = 0
+            prev_translate = None
+            for pcts_s, tf in stops:
+                pcts = [float(x.rstrip("%")) for x in pcts_s.split(",")]
+                if len(pcts) >= 2 and (pcts[-1] - pcts[0]) >= 20.0:
+                    long_still += 1
+                m_id = re.match(r"matrix\(1,0,0,1,([-\d.]+),([-\d.]+)\)", tf)
+                if m_id and prev_translate is not None:
+                    dock = float(prev_translate)
+                    ex, ey = float(m_id.group(1)) - dock, float(m_id.group(2))
+                    mag = (ex * ex + ey * ey) ** 0.5
+                    self.assertTrue(1.15 <= mag <= 2.25, f"{name}: near-field ripple {mag:.2f}px outside 1.2..2.2 px")
+                    pk = pcts[0]
+                    act_i = 0 if 24.0 <= pk < 28.0 else (1 if 57.0 <= pk < 61.0 else 2)
+                    ripple_by_act[act_i] += 1
+                mt = re.match(r"translate\(([-\d.]+)px\)", tf)
+                if mt:
+                    prev_translate = mt.group(1)
+            self.assertGreaterEqual(long_still, 3, "each act needs >=1.8s completely still reading window")
+        self.assertGreaterEqual(len(unique_mats), 12, "multi-capsule field must split across x/height lanes")
+        self.assertTrue(all(v >= 1 for v in ripple_by_act.values()), f"ripple missing act: {ripple_by_act}")
         self.assertIn("@keyframes sigStarEsc", id_svg)
         self.assertIn("@keyframes sigShA", id_svg)
         self.assertIn("@keyframes sigShB", id_svg)
@@ -662,7 +785,7 @@ class RenderProfileTests(unittest.TestCase):
         assert_survives_discourse_clean_svg(id_dark)
         self.assertNotIn("prefers-color-scheme", id_dark)
         self.assertIn("--sc-bg:#121124", id_dark)
-        self.assertLessEqual(len(id_dark.encode("utf-8")), 200_000)
+        self.assertLessEqual(len(id_dark.encode("utf-8")), 197_500)
 
         for p_idx in (1, 2, 3):
             id_static = rp.build_identity_signature_svg("ada-lovelace", "01_gemini", cfg, pose_override=p_idx)
@@ -699,8 +822,208 @@ class RenderProfileTests(unittest.TestCase):
             )
             self.assertTrue(out_lite.is_file())
             self.assertTrue(out_lite_dark.is_file())
-            self.assertLessEqual(out_lite.stat().st_size, 200_000)
-            self.assertLessEqual(out_lite_dark.stat().st_size, 200_000)
+            self.assertLessEqual(out_lite.stat().st_size, 197_500)
+            self.assertLessEqual(out_lite_dark.stat().st_size, 197_500)
+
+    # ---- particle geometry regression helpers (docked boxes, keyframe matrices, alpha masks) ----
+
+    @staticmethod
+    def _docked_boxes(parts: list, act: int) -> list[tuple[str, tuple[float, float, float, float]]]:
+        return [(p.kind, (p.box[0] + p.docks[act - 1], p.box[1], p.box[2] + p.docks[act - 1], p.box[3])) for p in parts]
+
+    def _assert_boxes_disjoint(self, boxes: list, label: str) -> None:
+        for i, (ka, a) in enumerate(boxes):
+            for kb, b in boxes[i + 1:]:
+                ox = min(a[2], b[2]) - max(a[0], b[0])
+                oy = min(a[3], b[3]) - max(a[1], b[1])
+                self.assertFalse(ox > 0.5 and oy > 0.5, f"{label}: block {ka}{i} {a} overlaps {kb} {b}")
+
+    def _assert_boxes_inside(self, boxes: list, limits: tuple[float, float, float, float], label: str) -> None:
+        for kind, b in boxes:
+            self.assertGreaterEqual(b[0], limits[0] - 1e-6, f"{label}: {kind} left {b}")
+            self.assertGreaterEqual(b[1], limits[1] - 1e-6, f"{label}: {kind} top {b}")
+            self.assertLessEqual(b[2], limits[2] + 1e-6, f"{label}: {kind} right {b}")
+            self.assertLessEqual(b[3], limits[3] + 1e-6, f"{label}: {kind} bottom {b}")
+
+    @staticmethod
+    def _track_matrices(svg: str, name: str) -> list[list[float]]:
+        m = re.search(rf"@keyframes {name}{{((?:[^{{}}]|\{{[^{{}}]*\}})*)\}}", svg)
+        assert m is not None, name
+        return [list(map(float, x.split(","))) for x in re.findall(r"matrix\(([^)]+)\)", m.group(1))]
+
+    def _assert_flight_inside(
+        self, svg: str, parts: list, bounds: tuple[float, float, float, float], label: str, track_of=None,
+    ) -> None:
+        """Every matrix stop of every roaming block keeps its rotated box inside the soft flight bounds."""
+        track_of = track_of or (lambda p, i: f"{p.kind}{i}")
+        for i, part in enumerate(parts):
+            mats = self._track_matrices(svg, track_of(part, i))
+            self.assertTrue(mats, f"{label}: {track_of(part, i)} has no matrix stop")
+            ox, oy = part.x, part.y  # CSS applies the matrix about transform-origin (the block pivot)
+            for a, b, c, d, e, f in mats:
+                for px in (part.box[0], part.box[2]):
+                    for py in (part.box[1], part.box[3]):
+                        x, y = ox + a * (px - ox) + c * (py - oy) + e, oy + b * (px - ox) + d * (py - oy) + f
+                        self.assertGreaterEqual(x, bounds[0] - 0.6, f"{label}: {track_of(part, i)} matrix cuts the left edge")
+                        self.assertGreaterEqual(y, bounds[1] - 0.6, f"{label}: {track_of(part, i)} matrix cuts the top edge")
+                        self.assertLessEqual(x, bounds[2] + 0.6, f"{label}: {track_of(part, i)} matrix cuts the right edge")
+                        self.assertLessEqual(y, bounds[3] + 0.6, f"{label}: {track_of(part, i)} matrix cuts the bottom edge")
+
+    def test_signature_header_docks_gaps_and_flight_bounds(self) -> None:
+        import build_readme_examples as bre
+
+        theme = rp.THEMES["01_gemini"]
+        ge = rp.GlyphEngine(rp.ATLAS_PATH)
+        glyph_defs: dict[str, str] = {}
+        cases = (
+            ("ada-lovelace", rp.ProfileConfig(), sample_stats("ada-lovelace"), dt.date(2026, 12, 26)),
+            (bre.LOREM_OWNER, bre.lorem_ipsum_config(), bre.lorem_ipsum_stats(), bre.LOREM_SYNC_DATE),
+            ("a" * 39, rp.ProfileConfig(), sample_stats("a" * 39), dt.date(2026, 12, 26)),
+        )
+        for owner, cfg, st, sync in cases:
+            ribbons = rp.derive_ribbons(cfg, st, ge)
+            parts, _, _ = rp._sig_build_header(owner, cfg, theme, ge, glyph_defs, ribbons, "var(--sc-ink1)", "var(--sc-ink2)", "var(--sc-muted)")
+            with self.subTest(owner=owner):
+                for act, limits in ((1, (26.0, 22.0, rp._SIG_BAY1[1], 56.0)), (2, (306.0, 22.0, 652.0, 56.0))):
+                    boxes = self._docked_boxes(parts, act)
+                    self._assert_boxes_inside(boxes, limits, f"Act {act}")
+                    self._assert_boxes_disjoint(boxes, f"Act {act}")
+                    wm_right = max(b[2] for k, b in boxes if k == "g")
+                    rb_left = min(b[0] for k, b in boxes if k == "r")
+                    self.assertGreaterEqual(rb_left - wm_right, rp._SIG_WING_GAP - 1e-6, f"Act {act}: wordmark-to-ribbon gap {rb_left - wm_right:.2f}")
+                # Act III wings: each wing = one wordmark half + gap + its ribbon groups; blocks never straddle the stage.
+                boxes3 = self._docked_boxes(parts, 3)
+                for kind, b in boxes3:
+                    inside = (rp._SIG_WINGS[0][0] - 0.02 <= b[0] and b[2] <= rp._SIG_WINGS[0][1] + 0.02) or (rp._SIG_WINGS[1][0] - 0.02 <= b[0] and b[2] <= rp._SIG_WINGS[1][1] + 0.02)
+                    self.assertTrue(inside, f"Act III: {kind} block {b} leaves the wings")
+                self._assert_boxes_disjoint(boxes3, "Act III")
+                for lo, hi in rp._SIG_WINGS:
+                    wing = [kb for kb in boxes3 if lo <= kb[1][0] and kb[1][2] <= hi]
+                    wm_right = max(b[2] for k, b in wing if k == "g")
+                    rb_left = min(b[0] for k, b in wing if k == "r")
+                    self.assertGreaterEqual(rb_left - wm_right, rp._SIG_WING_GAP - 0.02, f"Act III wing {lo}: gap {rb_left - wm_right:.2f}")
+                    self.assertLessEqual(max(b[2] for _, b in wing), hi + 0.02)
+                # Ribbon bricks are compact tiles: every row is [lead band][word bricks] with no orphan end cap.
+                self.assertEqual(sum(1 for p in parts if p.kind == "r"), sum(2 + len(l) + len(r) for l, r in rp._ribbon_row_groups(ribbons)))
+                # Dense flight: every matrix stop of every header block stays inside the pop-out skyline.
+                svg = rp.build_signature_svg(owner, "01_gemini", st, sync, cfg)
+                self._assert_flight_inside(svg, parts, rp._SIG_POP_BOUNDS, owner, track_of=lambda p, i: f"h{i}")
+                # Act I data blocks keep >= 10 px clear of the slanted purple divider (x = 434 - 22 * (y - 18) / 160.5).
+                blocks = [b for b in rp._sig_build_data_blocks(
+                    owner, st, sync, theme, ge, glyph_defs, "var(--sc-bg)", "var(--sc-alt)", "var(--sc-ink1)", "var(--sc-ink2)",
+                    "var(--sc-muted)", "var(--sc-lv1)", "var(--sc-strip-bg)", "var(--sc-strip-fg)", "var(--sc-streak-fg)",
+                ) if b.act == 1]
+                self.assertEqual(len(blocks), 19)
+                for b in blocks:
+                    self.assertLessEqual(b.x1, rp._SIG_BAY1[1] + 1e-6, f"{b.side} block right edge {b.x1}")
+                    divider_left = 434.0 - 22.0 * (b.y1 - 18.0) / 160.5
+                    self.assertGreaterEqual(divider_left - b.x1, 10.0, f"Act I block x1={b.x1} y1={b.y1} only {divider_left - b.x1:.1f}px before the divider")
+                # Resting Act I data never crosses the character silhouette (x >= 431.6) nor the wing corridors.
+                for b in blocks:
+                    self.assertLessEqual(b.x1, rp._SIG_BAY1[1])
+
+    def test_identity_signature_docks_margins_and_flight_bounds(self) -> None:
+        import build_readme_examples as bre
+
+        theme = rp.THEMES["01_gemini"]
+        ge = rp.GlyphEngine(rp.ATLAS_PATH)
+        glyph_defs: dict[str, str] = {}
+        cfg = bre.lorem_ipsum_config()
+        parts = rp._identity_parts(bre.LOREM_OWNER, cfg, theme, ge, glyph_defs, bre.LOREM_RIBBONS)
+        for act in (1, 2, 3):
+            boxes = self._docked_boxes(parts, act)
+            self._assert_boxes_inside(boxes, rp._ID_SAFE, f"lite Act {act}")
+            self._assert_boxes_disjoint(boxes, f"lite Act {act}")
+        # Act III left ribbons stop short of the centred character silhouette (ink x >= 141).
+        left3 = [b for k, b in self._docked_boxes(parts, 3) if k == "r" and b[2] < 300.0]
+        self.assertEqual(len(left3), 6)
+        self.assertLessEqual(max(b[2] for b in left3), rp._ID_LEFT_LIMIT)
+        # Compact tiles: [lead band][word bricks] per side, no orphan trailing band.
+        groups = rp._ribbon_row_groups(bre.LOREM_RIBBONS)
+        self.assertEqual(sum(1 for p in parts if p.kind == "r"), sum(2 + len(l) + len(r) for l, r in groups))
+        self.assertEqual(sum(1 for p in parts if p.kind == "r" and "<use" not in p.svg), 4, "exactly one lead band per group")
+        svg = rp.build_identity_signature_svg(bre.LOREM_OWNER, "01_gemini", cfg, stats=bre.lorem_ipsum_stats())
+        self._assert_flight_inside(svg, parts, rp._ID_FLIGHT_BOUNDS, "lite")
+
+    def test_character_alpha_masks_never_touch_resting_ink(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Optional Pillow dependency not installed (alpha-mask audit needs WebP decoding)")
+
+        import base64
+        import io
+
+        def opaque_cells(alpha: bytes, w: int, h: int, x: float, y: float, bw: float, bh: float, W: int, H: int) -> bytearray:
+            """Nearest-sample a WebP alpha plane placed at (x, y, bw, bh) onto the W x H CSS grid."""
+            cells = bytearray(W * H)
+            sx, sy = w / bw, h / bh
+            for cy in range(max(0, int(math.floor(y))), min(H, int(math.ceil(y + bh)))):
+                py = min(h - 1, max(0, int((cy + 0.5 - y) * sy)))
+                row = py * w
+                for cx in range(max(0, int(math.floor(x))), min(W, int(math.ceil(x + bw)))):
+                    if alpha[row + min(w - 1, max(0, int((cx + 0.5 - x) * sx)))] > 24:
+                        cells[cy * W + cx] = 1
+            return cells
+
+        def touches(mask: bytearray, box: tuple[float, float, float, float], W: int) -> bool:
+            for cy in range(max(0, int(math.floor(box[1]))), min(len(mask) // W, int(math.ceil(box[3])))):
+                if any(mask[cy * W + cx] for cx in range(max(0, int(math.floor(box[0]))), min(W, int(math.ceil(box[2]))))):
+                    return True
+            return False
+
+        import math
+        import build_readme_examples as bre
+
+        theme = rp.THEMES["01_gemini"]
+        ge = rp.GlyphEngine(rp.ATLAS_PATH)
+        glyph_defs: dict[str, str] = {}
+        st = bre.lorem_ipsum_stats()
+        cfg = bre.lorem_ipsum_config()
+        sig_dir = rp.CHARS_DIR / "01_gemini" / "sig_cels"
+        sig_meta = json.loads((sig_dir / "meta.json").read_text(encoding="utf-8"))
+        header, _, _ = rp._sig_build_header(bre.LOREM_OWNER, cfg, theme, ge, glyph_defs, bre.LOREM_RIBBONS, "var(--sc-ink1)", "var(--sc-ink2)", "var(--sc-muted)")
+        blocks = rp._sig_build_data_blocks(
+            bre.LOREM_OWNER, st, bre.LOREM_SYNC_DATE, theme, ge, glyph_defs, "var(--sc-bg)", "var(--sc-alt)", "var(--sc-ink1)", "var(--sc-ink2)",
+            "var(--sc-muted)", "var(--sc-lv1)", "var(--sc-strip-bg)", "var(--sc-strip-fg)", "var(--sc-streak-fg)",
+        )
+        for act in (1, 2, 3):
+            mask = bytearray(680 * 180)
+            for key in sig_meta:
+                if key == f"s{act}" or key.startswith(f"s{act}_i"):
+                    im = Image.open(sig_dir / f"{key}.webp").convert("RGBA")
+                    x, y, w, h = sig_meta[key]
+                    cells = opaque_cells(im.getchannel("A").tobytes(), im.width, im.height, x, y, w, h, 680, 180)
+                    mask = bytearray(m or c for m, c in zip(mask, cells))
+            self.assertGreater(sum(mask), 500, f"680x180 Act {act}: character mask decoded empty")
+            for kind, box in self._docked_boxes(header, act):
+                self.assertFalse(touches(mask, box, 680), f"680x180 Act {act}: header block {kind} {box} overlaps the character alpha")
+            for b in blocks:
+                if b.act == act:
+                    self.assertFalse(touches(mask, (b.x0, b.y0, b.x1, b.y1), 680), f"680x180 Act {act}: data block {(b.x0, b.y0, b.x1, b.y1)} overlaps the character alpha")
+
+        # 626x174 identity signature: the character is a root CSS background strip; decode its hold rows.
+        svg = rp.build_identity_signature_svg(bre.LOREM_OWNER, "01_gemini", cfg, stats=st)
+        strips = json.loads((sig_dir / "id_strips.json").read_text(encoding="utf-8"))
+        b64s = re.findall(r'data:image/webp;base64,([^"]+)', svg)
+        self.assertEqual(len(b64s), 3)
+        holds_im = Image.open(io.BytesIO(base64.b64decode(b64s[1]))).convert("RGBA")
+        crys_im = Image.open(io.BytesIO(base64.b64decode(b64s[0]))).convert("RGBA")
+        th, pad = int(strips["hold_th"]), int(strips["hold_pad"])
+        parts = rp._identity_parts(bre.LOREM_OWNER, cfg, theme, ge, glyph_defs, bre.LOREM_RIBBONS)
+        for act in (1, 2, 3):
+            row = int(strips["hold_rows"][f"p{act}"])
+            x0 = float(strips["hold_row_x0s"][str(row)])
+            tile = holds_im.crop((0, row * (th + pad), holds_im.width, row * (th + pad) + th))
+            scale = th / 174.0
+            mask = opaque_cells(tile.getchannel("A").tobytes(), tile.width, tile.height, x0, 0.0, tile.width / scale, 174.0, 626, 174)
+            if act == 2:
+                ct = crys_im.crop((0, th + pad, crys_im.width, 2 * th + pad))
+                cmask = opaque_cells(ct.getchannel("A").tobytes(), ct.width, ct.height, float(strips["crys_x0"]), 0.0, ct.width / scale, 174.0, 626, 174)
+                mask = bytearray(m or c for m, c in zip(mask, cmask))
+            self.assertGreater(sum(mask), 500, f"lite Act {act}: character mask decoded empty")
+            for kind, box in self._docked_boxes(parts, act):
+                self.assertFalse(touches(mask, box, 626), f"626x174 Act {act}: ink block {kind} {box} overlaps the character alpha")
 
     def test_http_json_retries_transient_tls_timeout_and_fails_fast_on_404(self) -> None:
         import io

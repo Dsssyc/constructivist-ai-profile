@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Pre-bake 680x180 forum signature 2.5D Pop-Out Follow-Cam hold & transition mini-cels (`sig_cels/`).
+"""Pre-bake 680x180 full-card 3-station 2.5D pop-out signature cels (`sig_cels/`).
 
-Maps a character's 1040x430 banner holds (`holds/`) and 2-koma transition cels (`cels/`)
-through a smooth, endpoint-locked 2D Follow-Cam trajectory into the 2.5D pop-out window
-(`x in [356, 680], y in [0, 178]`, unclipped across top `y < 18`, right `x > 672`, and left diagonal divider!).
+Maps a character's banner holds (`holds/`) and 2-koma transition cels (`cels/`) through a smooth
+2D trajectory across the full `680 x 178.5` card stage (`inner card x=14..666, y=18..178.5`), letting
+the silhouette break freely across the left, top, and right card edges: right station (Act I),
+left station (Act II), and dead-center spotlight station (Act III).
 """
 from __future__ import annotations
 
@@ -22,11 +23,12 @@ from PIL import Image
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHARS_DIR = REPO_ROOT / "assets/characters"
 
-# Unclipped 2.5D pop-out window for 680x180 daily WebP-cel signature (`sig_cels/*.webp`)
-STAGE_X0 = 356.0
+# Full-card 2.5D pop-out stage for 680x180 daily WebP-cel signature (`sig_cels/*.webp`):
+# Inner card frame is x=14..666, y=18..178.5 (left/top/right 2.5D skyline margins).
+STAGE_X0 = 0.0
 STAGE_Y0 = 0.0
-STAGE_W = 324.0
-STAGE_H = 178.0
+STAGE_W = 680.0
+STAGE_H = 178.5
 
 # 626x174 full-card playground 2.5D pop-out sub-viewports for Discourse-upload-safe CSS-background strips (`id_strips.json`):
 # Unified wide card is x=18..556 (width 538), y=36..168 (height 132), with 18px left sky, 36px top sky, and 70px right sky
@@ -73,10 +75,15 @@ CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
         "banner_hold_tx": {1: 368.0, 2: 24.0, 3: 182.3},
         "banner_hold_ty": -20.56,
         "banner_hold_sc": 0.44,
+        # Full-card three-station 2.5D pop-out holds (`source_px * scale + (tx, ty)`):
+        # Act I right bay (x_min >= 426, tail breaks x > 666, ears/ahoge break y < 18);
+        # Act II left bay (tail breaks x < 14, body + twin crystal stay x_max <= 300) with 1.066x head-size
+        # compensation (0.2516 / 0.236 = 1.0661, matching id_holds 0.258 vs 0.242);
+        # Act III dead-center V-sign spotlight (corridor x in [192, 488] for y >= 22, V-sign breaks y < 18).
         "sig_holds": {
-            1: (394.0, -11.5, 0.280),
-            2: (360.0, -18.5, 0.246),
-            3: (368.0, -11.5, 0.280),
+            1: (386.9, -9.3, 0.236),
+            2: (-26.8, -21.0, 0.2516),
+            3: (159.58, -8.8, 0.236),
         },
         "id_holds": {
             1: (266.0, -4.0, 0.242),   # Far-Right perch (x=312..625): hair breaks 69px past right border x=556; unified nameplate on Left!
@@ -101,7 +108,7 @@ def _head_center_and_top(rgba: np.ndarray, bx: float, by: float, sc: float) -> t
     """Measure face/upper-head (cx, cy) and highest visible pixel in 1040x430 banner coords.
 
     Prioritizes upper warm skin/eye pixels so thrown-up hair plumes during crouch landings
-    never trick Follow-Cam into pushing the character's face off the bottom of the signature card.
+    never let the head tracker push the character's face off the bottom of the signature card.
     """
     a = rgba[:, :, 3].astype(np.float32) / 255.0
     ys, xs = np.where(a > 0.15)
@@ -340,13 +347,16 @@ def bake_character_signature_cels(
                 )
                 idle_baked += 1
 
-        # 3. Bake 3 x 8 Follow-Cam transition mini-cels (2D head-tracked so crouches never duck out of 180px frame)
+        # 3. Bake 3 x 8 full-card roaming transition mini-cels from interior active source frames.
+        #    Trajectory: 1->2 full-card parabolic pounce right-to-left; 2->3 turn/leap left-to-center
+        #    (head stays framed, never sinks to the floor); 3->1 center-to-right forward leap with early
+        #    landing curve `ux = min(1.0, u / 0.64)`.
         ker = (1.0, 2.0, 3.0, 2.0, 1.0)
         for v_idx, k0, k1 in ((1, 1, 2), (2, 2, 3), (3, 3, 1)):
-            m0, tx0, ty0 = t_holds[k0]
-            m1, tx1, ty1 = t_holds[k1]
-            hx0, hs0, hy0, hys0 = hold_head[k0]
-            hx1, hs1, hy1, hys1 = hold_head[k1]
+            m0, _tx0, _ty0 = t_holds[k0]
+            m1, _tx1, _ty1 = t_holds[k1]
+            _hx0, hcx0, _hy0, hcy0 = hold_head[k0]
+            _hx1, hcx1, _hy1, hcy1 = hold_head[k1]
 
             cels_rgba: list[np.ndarray] = []
             cels_box: list[tuple[float, float, float]] = []
@@ -366,52 +376,47 @@ def bake_character_signature_cels(
                 raw_cys.append(cy_i)
                 raw_tops.append(top_i)
 
-            pad_cx = [hx0, hx0] + raw_cxs + [hx1, hx1]
+            # Rebase hold head signature anchors into the banner coordinate frame of raw cel heads,
+            # then smooth the tracked head so per-cel pose jitter never breaks the arc.
+            h_bx0 = (hcx0 - _tx0) / m0 if m0 else raw_cxs[0]
+            h_bx1 = (hcx1 - _tx1) / m1 if m1 else raw_cxs[-1]
+            h_by0 = (hcy0 - _ty0) / m0 if m0 else raw_cys[0]
+            h_by1 = (hcy1 - _ty1) / m1 if m1 else raw_cys[-1]
+            pad_cx = [h_bx0, h_bx0] + raw_cxs + [h_bx1, h_bx1]
             sm_cxs = [sum(pad_cx[i + j] * ker[j] for j in range(5)) / 9.0 for i in range(n_v)]
-            pad_cy = [hy0, hy0] + raw_cys + [hy1, hy1]
+            pad_cy = [h_by0, h_by0] + raw_cys + [h_by1, h_by1]
             sm_cys = [sum(pad_cy[i + j] * ker[j] for j in range(5)) / 9.0 for i in range(n_v)]
 
-            ms: list[float] = []
-            txs: list[float] = []
-            req_tys: list[float] = []
-            min_tys: list[float] = []
-            for i in range(n_v):
-                u = (i + 1) / float(n_v + 1)
-                su = u * u * (3.0 - 2.0 * u)
+            chosen_indices = _sample_interior_cel_indices(n_v, SIG_CEL_COUNT)
+            for out_idx, src_idx in enumerate(chosen_indices):
+                u_raw = (src_idx + 1) / float(n_v + 1)
+                # 3->1 early landing curve: airborne travel completes by ~64% of the leap, then settles right.
+                u_eff = min(1.0, u_raw / 0.64) if v_idx == 3 else u_raw
+                su = u_eff * u_eff * (3.0 - 2.0 * u_eff)
                 mi = m0 + (m1 - m0) * su
-                target_hs = hs0 + (hs1 - hs0) * su
-                target_hys = hys0 + (hys1 - hys0) * su
-                tx_track = target_hs - mi * sm_cxs[i]
-                # Track 75% of vertical crouch/hop so head stays well-framed in 180px height while preserving bounce feel
-                ty_interp = ty0 + (ty1 - ty0) * su
-                ty_track = 0.25 * ty_interp + 0.75 * (target_hys - mi * sm_cys[i])
-                w0 = (1.0 - u) ** 4
-                w1 = u ** 4
-                txi = w0 * tx0 + w1 * tx1 + (1.0 - w0 - w1) * tx_track
-                tyi_raw = w0 * ty0 + w1 * ty1 + (1.0 - w0 - w1) * ty_track
-                min_ty = 1.5 - mi * raw_tops[i]
-                ms.append(mi)
-                txs.append(txi)
-                min_tys.append(min_ty)
-                req_tys.append(max(tyi_raw, min_ty))
-
-            pad_ty = [ty0, ty0] + req_tys + [ty1, ty1]
-            sm_tys = [
-                max(min_tys[i], sum(pad_ty[i + j] * ker[j] for j in range(5)) / 9.0)
-                for i in range(n_v)
-            ]
-
-            for out_idx, src_idx in enumerate(_sample_cel_indices(n_v, SIG_CEL_COUNT)):
-                sv_key = f"sv{v_idx}_{out_idx:02d}"
+                target_x = hcx0 + (hcx1 - hcx0) * su
+                target_y = hcy0 + (hcy1 - hcy0) * su
+                # Full-card parabolic arcs: lift above the horizontal chord during each pounce/leap.
+                arc_lift = (-18.0, -22.0, -20.0)[v_idx - 1] * 4.0 * u_eff * (1.0 - u_eff)
+                target_y += arc_lift
+                tx_i = target_x - mi * sm_cxs[src_idx]
+                ty_track = target_y - mi * sm_cys[src_idx]
+                # Keep the top of the silhouette inside the stage skyline (>= 2 px) and never let the
+                # head sink to the floor for 2->3 (head centre guard at y <= 128).
+                min_ty = 2.0 - mi * raw_tops[src_idx]
+                ty_i = max(ty_track, min_ty)
+                head_sink_ty = 128.0 - mi * sm_cys[src_idx]
+                ty_i = min(ty_i, max(min_ty, head_sink_ty))
                 bx_i, by_i, sc_i = cels_box[src_idx]
+                sv_key = f"sv{v_idx}_{out_idx:02d}"
                 sig_meta[sv_key] = _warp_crop_encode(
                     cels_rgba[src_idx],
                     bx_i,
                     by_i,
                     sc_i,
-                    ms[src_idx],
-                    txs[src_idx],
-                    sm_tys[src_idx],
+                    mi,
+                    tx_i,
+                    ty_i,
                     cel_retina,
                     cel_q,
                     cel_alpha_q,
@@ -654,10 +659,12 @@ def _bake_identity_webp_strips(
         "sequences": {"1": [["p1", 1]], "2": [["p2", 1]], "3": [["p3", 1]]},
     }
     ret_hold = float(m_spec["ret_hold"])
-    hold_q_u = int(m_spec["hold_q"])
+    # Compact Direct-Upload budget: keep the 9-tile hold/idle strip + 12 cels comfortably inside the
+    # <=197.5 KB raw / <=200 KB Nokogiri serialized signature-lite ceiling on every theme/username.
+    hold_q_u = max(36, int(m_spec["hold_q"]) - 5)
     hold_aq_u = int(m_spec["hold_alpha_q"])
     ret_cel = float(m_spec["ret_cel"])
-    cel_q_u = int(m_spec["cel_q"])
+    cel_q_u = max(38, int(m_spec["cel_q"]) - 5)
     cel_aq_u = int(m_spec["cel_alpha_q"])
     ret_static = ID_RET_STATIC
     ret_crys = 1.15
@@ -669,10 +676,12 @@ def _bake_identity_webp_strips(
             act_x0[int(k_a)] = float(np.clip(v_x, 0.0, ID_SVG_W - ID_HOLD_W))
 
     id_head: dict[int, tuple[float, float, float, float]] = {}
+    hold_heads: dict[str, list[float]] = {}
     for k, hk in ((1, "s1"), (2, "s2_body"), (3, "s3")):
         cx_b, cy_b, _ = _head_center_and_top(hold_rgba[hk][1], b_tx[k], b_ty, b_sc)
         mk, txk, tyk = t_id_holds[k]
         id_head[k] = (cx_b, mk * cx_b + txk, cy_b, mk * cy_b + tyk)
+        hold_heads[str(k)] = [round(id_head[k][1], 1), round(id_head[k][3], 1)]
 
     p1 = hold_rgba["s1"][1]
     p2 = hold_rgba["s2_body"][1]
@@ -743,6 +752,7 @@ def _bake_identity_webp_strips(
     ker = (1.0, 2.0, 3.0, 2.0, 1.0)
     cel_tiles: list[Image.Image] = []
     cel_row_x0s: dict[str, float] = {"0": act_x0[1]}
+    motion_heads: dict[str, list[list[float]]] = {}
     for v_idx, k0, k1 in ((1, 1, 2), (2, 2, 3), (3, 3, 1)):
         m0, tx0, ty0 = t_id_holds[k0]
         m1, tx1, ty1 = t_id_holds[k1]
@@ -812,6 +822,13 @@ def _bake_identity_webp_strips(
             if (id_cel_picks and v_idx in id_cel_picks and len(id_cel_picks[v_idx]) == ID_CEL_COUNT and max(id_cel_picks[v_idx]) < n_v)
             else _sample_interior_cel_indices(n_v, ID_CEL_COUNT)
         )
+        motion_heads[str(v_idx)] = [
+            [
+                round(ms[src_idx] * raw_cxs[src_idx] + txs[src_idx], 1),
+                round(max(8.0, min(ID_FLOOR_Y - 6.0, ms[src_idx] * raw_cys[src_idx] + sm_tys[src_idx])), 1),
+            ]
+            for src_idx in chosen_indices
+        ]
         for src_idx in chosen_indices:
             bx_i, by_i, sc_i = cels_box[src_idx]
             x_lo_b, x_hi_b = cels_xspan_raw[src_idx]
@@ -881,11 +898,13 @@ def _bake_identity_webp_strips(
         "n_cels_per_act": ID_CEL_COUNT,
         "cels_b64": cels_b64,
         "static_holds_b64": static_b64s,
+        "hold_heads": hold_heads,
+        "motion_heads": motion_heads,
     }
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Pre-bake 680x180 Follow-Cam signature mini-cels & <=200KB unsplit identity strips.")
+    ap = argparse.ArgumentParser(description="Pre-bake 680x180 full-card roaming signature mini-cels & <=200KB unsplit identity strips.")
     ap.add_argument("--character", default="01_gemini", choices=tuple(CHAR_SIG_SPECS.keys()))
     ap.add_argument("--hold-retina", type=float, default=1.36)
     ap.add_argument("--cel-retina", type=float, default=0.88)

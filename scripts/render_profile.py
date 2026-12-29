@@ -2266,7 +2266,7 @@ def build_svg(
     return svg
 
 
-# ==================== Tier-B 3-Act Animated 680x180 Forum Signature (<=700x220, SVG Vector + Follow-Cam Cels) ====================
+# ==================== 3-Act Animated 680x180 Forum Signature (<=700x220, SVG Vector + Full-Card Roaming Cels) ====================
 
 def _signature_theme_vars(theme: ThemeSpec) -> tuple[str, str]:
     """Return (light_css_vars, dark_css_vars) for the 680x180 signature card surface & typography."""
@@ -2298,6 +2298,966 @@ def _signature_theme_vars(theme: ThemeSpec) -> tuple[str, str]:
     return light_vars, dark_vars
 
 
+# ==================== 680x180 Full-Card Particles, Capsule Field & Modular Blocks ====================
+
+# Persistent top-bar layout (user units). The wordmark and its ribbon word bricks dock on the Act I
+# left bay, slide one bay right for Act II, and split into the Act III wings (x=24..186 / 494..656).
+# Every wing holds one wordmark half + a >=10 px breathing gap + one ribbon group per row, so the
+# wordmark halves are capped at `_SIG_WM_MAX_HALF` and the brick type scales to fit the tightest group.
+_SIG_WM_X0, _SIG_WM_BASE = 26.0, 48.5
+_SIG_WM_MAX_HALF = 56.0
+_SIG_WING_GAP = 10.0
+_SIG_WINGS = ((24.0, 186.0), (494.0, 656.0))
+_SIG_RIB_ROWS, _SIG_RIB_H = (22.5, 37.0), 13.5
+_SIG_RIB_SEAM, _SIG_RIB_BAND = 3.0, 3.0
+_SIG_FS_MAX, _SIG_FS_MIN = 9.6, 6.6
+_SIG_DOCK2 = 280.0
+# Ink flight limits inside `sigPopClip` (0..680 x 0..178.5): the top leaves room for the spark debris
+# that rides each block, so nothing is ever cut by the canvas edge.
+_SIG_POP_BOUNDS = (3.0, 8.0, 677.0, 170.0)
+# Vertical lift of roaming ink along the capsule streamlines, shared by both signatures (keeps the
+# skyline crossing readable instead of pinning every glyph on the soft bounds).
+_INK_LIFT = 0.55
+# Act I left data bay; its right edge keeps >= 10 px clear of the slanted stage divider at every row.
+_SIG_BAY1 = (26.0, 398.0)
+
+
+@dataclasses.dataclass(frozen=True)
+class _SigHeaderPart:
+    """One persistent top-bar ink block: rest bounding box plus its Act II / Act III horizontal docks."""
+
+    kind: str
+    box: tuple[float, float, float, float]
+    dock2: float
+    dock3: float
+    svg: str
+
+    @property
+    def x(self) -> float:
+        return (self.box[0] + self.box[2]) * 0.5
+
+    @property
+    def y(self) -> float:
+        return (self.box[1] + self.box[3]) * 0.5
+
+    @property
+    def docks(self) -> tuple[float, float, float]:
+        return 0.0, self.dock2, self.dock3
+
+
+@dataclasses.dataclass(frozen=True)
+class _SigDataBlock:
+    act: int
+    side: str
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    svg: str
+
+    @property
+    def pivot(self) -> tuple[float, float]:
+        return (self.x0 + self.x1) * 0.5, (self.y0 + self.y1) * 0.5
+
+
+def _sig_text(
+    ge: GlyphEngine,
+    glyph_defs: dict[str, str],
+    text: str,
+    x: float,
+    y: float,
+    size: float,
+    fill: str,
+    font_key: str = "mono",
+    tracking_em: float = 0.02,
+    align: str = "left",
+    max_w: float | None = None,
+    min_condense: float = 0.72,
+    height_px: float | None = None,
+) -> tuple[str, float]:
+    """Right/center-aware shared-glyph text helper for the 680x180 vector cards."""
+    g, w = ge.text_use_g(
+        text, 0.0, y, size, fill, glyph_defs, font_key, tracking_em,
+        max_w=max_w, min_condense=min_condense, height_px=height_px,
+    )
+    if not g:
+        return "", 0.0
+    tx = x - w if align == "right" else (x - w * 0.5 if align == "center" else x)
+    if abs(tx) > 1e-6:
+        g, w = ge.text_use_g(
+            text, tx, y, size, fill, glyph_defs, font_key, tracking_em,
+            max_w=max_w, min_condense=min_condense, height_px=height_px,
+        )
+    return g, w
+
+
+def _sig_matrix(dx: float, dy: float, angle: float, stretch: float) -> str:
+    """Area-preserving rotate/stretch matrix with det == 1 (rounded compactly)."""
+    radians = math.radians(angle)
+    c, s = math.cos(radians), math.sin(radians)
+    values = [c * stretch, s * stretch, -s / stretch, c / stretch, dx, dy]
+    nums = [f"{round(v, 3) or 0:g}" for v in values[:4]] + [f"{round(v, 2) or 0:g}" for v in values[4:]]
+    return "matrix(" + ",".join(nums).replace("-0.", "-.").replace(",0.", ",.") + ")"
+
+
+def _soft_clamp(value: float, lo: float, hi: float, k: float = 5.0) -> float:
+    """Smoothly keep `value` inside (lo, hi): asymptotic to the limits, identity far away (no hard kinks)."""
+    def floor(v: float) -> float:
+        return v if v - lo >= 36.0 else lo + k * math.log1p(math.exp((v - lo) / k))
+
+    def ceil(v: float) -> float:
+        return v if hi - v >= 36.0 else hi - k * math.log1p(math.exp((hi - v) / k))
+
+    return ceil(floor(value))
+
+
+def _bounded_shift(
+    box: tuple[float, float, float, float], dx: float, dy: float, angle: float, stretch: float, bounds: tuple[float, float, float, float],
+) -> tuple[float, float]:
+    """Keep the rotated/stretched box inside `bounds` by soft-limiting its translation."""
+    cx, cy = (box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5
+    radians = math.radians(angle)
+    c, s = math.cos(radians), math.sin(radians)
+    corners = [((px - cx) * c * stretch - (py - cy) * s / stretch, (px - cx) * s * stretch + (py - cy) * c / stretch)
+               for px in (box[0], box[2]) for py in (box[1], box[3])]
+    left = min(p[0] for p in corners)
+    right = max(p[0] for p in corners)
+    top = min(p[1] for p in corners)
+    bottom = max(p[1] for p in corners)
+    lo_x, lo_y, hi_x, hi_y = bounds
+    return (
+        _soft_clamp(dx, lo_x - cx - left, hi_x - cx - right),
+        _soft_clamp(dy, lo_y - cy - top, hi_y - cy - bottom),
+    )
+
+
+def _ribbon_row_groups(ribbons: tuple[str, str]) -> list[tuple[list[str], list[str]]]:
+    """Split each ribbon at `//` (or its word midpoint) into 1..2 compact word bricks per side."""
+    row_groups: list[tuple[list[str], list[str]]] = []
+    for text in ribbons:
+        if "//" in text:
+            ls, rs = text.split("//", 1)
+            ltoks, rtoks = ls.split(), rs.split()
+        else:
+            words = text.split()
+            if len(words) >= 2:
+                mid = (len(words) + 1) // 2
+                ltoks, rtoks = words[:mid], words[mid:]
+            else:
+                word = words[0] if words else "·"
+                mid = max(1, len(word) // 2)
+                ltoks, rtoks = [word[:mid]], [word[mid:] or "·"]
+        if not ltoks or not rtoks:
+            joined = " ".join(ltoks + rtoks)
+            mid = max(1, len(joined) // 2)
+            ltoks, rtoks = [joined[:mid]], [joined[mid:] or "·"]
+        row_groups.append((_compact_ribbon_words(ltoks), _compact_ribbon_words(rtoks)))
+    return row_groups
+
+
+def _ink_width(ge: GlyphEngine, text: str, fs: float) -> float:
+    """Bebas caps ink width at `fs` (`measure_and_build` returns (minx, miny, maxx, maxy) in atlas units)."""
+    _, bnd, _ = ge.measure_and_build(text.upper(), "bebas", .1)
+    return max(1.0, (bnd[2] - bnd[0]) * fs / 100.0)
+
+
+def _brick_group_width(ge: GlyphEngine, texts: list[str], fs: float) -> float:
+    """Lead band + one seam before every brick; each brick = ink + 6.5 padding + 4 px slant."""
+    return 2.0 * _SIG_RIB_BAND + len(texts) * (_SIG_RIB_SEAM + 10.5) + sum(_ink_width(ge, t, fs) for t in texts)
+
+
+def _ribbon_font_size(
+    ge: GlyphEngine, row_groups: list[tuple[list[str], list[str]]], budget_l: float, budget_r: float, fs_max: float, fs_min: float,
+) -> float:
+    """One shared type size for every ribbon brick, shrunk just enough that each group fits its dock budget."""
+    fs = fs_max
+    for lbricks, rbricks in row_groups:
+        for texts, budget in ((lbricks, budget_l), (rbricks, budget_r)):
+            need = sum(_ink_width(ge, t, fs_max) for t in texts)
+            if need > 0.0:
+                over = _brick_group_width(ge, texts, fs_max) - need
+                fs = min(fs, fs_max * max(0.0, budget - over) / need)
+    return max(fs_min, fs)
+
+
+def _sig_build_header(
+    owner: str,
+    cfg: ProfileConfig,
+    theme: ThemeSpec,
+    ge: GlyphEngine,
+    glyph_defs: dict[str, str],
+    ribbons: tuple[str, str],
+    c_ink1: str,
+    c_ink2: str,
+    c_muted: str,
+) -> tuple[list[_SigHeaderPart], float, float]:
+    """Build top-bar single-char wordmark particles + compact ribbon word bricks (persistent Layer 1).
+
+    Ribbon rows are laid out from measured ink widths (`cur_x += chip_w + seam`) so every brick is a
+    self-contained parallelogram with uniform constructivist seams and no trailing orphan band.
+    """
+    parts: list[_SigHeaderPart] = []
+    max_wm_total, max_wm_half = 2.0 * _SIG_WM_MAX_HALF, _SIG_WM_MAX_HALF
+    wml_display = 0.0
+    wmr_display = 0.0
+    cursor_w = 0.0
+
+    def add(kind: str, x0: float, y0: float, x1: float, y1: float, svg: str, dock3: float) -> None:
+        parts.append(_SigHeaderPart(kind, (x0, y0, x1, y1), _SIG_DOCK2, round(dock3, 2), svg))
+
+    if cfg.wordmark_svg_content:
+        fragment = cfg.wordmark_svg_content
+        for tok, val in {
+            "{{PRIMARY}}": c_ink1,
+            "{{SECONDARY}}": c_ink2,
+            "{{ACCENT}}": theme.accent,
+            "{{ACCENT_ALT}}": theme.accent_alt,
+            "{{CARD_BG}}": "var(--sc-bg)",
+            "{{MUTED}}": c_muted,
+        }.items():
+            fragment = fragment.replace(tok, val)
+        glyphs = _wordmark_glyphs(fragment)
+        if glyphs:
+            gx0, gx1 = glyphs[0][0], glyphs[-1][1]
+            gy0, gy1 = min(g[2] for g in glyphs), max(g[3] for g in glyphs)
+            target = gx0 + (gx1 - gx0) * .56
+            cut = min(range(1, len(glyphs)), key=lambda i: abs((glyphs[i - 1][1] + glyphs[i][0]) / 2 - target), default=1)
+            right = glyphs[cut][0] if cut < len(glyphs) else gx1
+            scale = min(
+                .42,
+                max_wm_total / max(1.0, gx1 - gx0),
+                max_wm_half / max(1.0, glyphs[cut - 1][1] - gx0),
+                max_wm_half / max(1.0, gx1 - right),
+                26.0 / max(1.0, gy1 - gy0),
+            )
+            tx = _SIG_WM_X0 - gx0 * scale
+            ty = 37.0 - 0.5 * (gy0 + gy1) * scale
+            wml_display = (right - gx0) * scale
+            wmr_display = (gx1 - right) * scale
+            for start, stop, side in ((0, cut, "L"), (cut, len(glyphs), "R")):
+                step = 1 if len(glyphs) <= 8 else math.ceil((stop - start) / 4)
+                for j in range(start, stop, max(1, step)):
+                    group = glyphs[j:min(j + step, stop)]
+                    bx0 = tx + group[0][0] * scale
+                    bx1 = tx + group[-1][1] * scale
+                    by0 = ty + min(g[2] for g in group) * scale
+                    by1 = ty + max(g[3] for g in group) * scale
+                    dx3 = _SIG_WINGS[0][0] - _SIG_WM_X0 if side == "L" else _SIG_WINGS[1][0] - (tx + right * scale)
+                    add("g", bx0, by0, bx1, by1, f'<g transform="translate({tx:g} {ty:g}) scale({scale:g})">{"".join(g[4] for g in group)}</g>', dx3)
+
+    if not parts:
+        face = "archivo" if len(owner) <= 12 else "bebas"
+        label = owner if face == "archivo" else owner.upper()
+        tracking = -.02 if face == "archivo" else .02
+        mid = (len(label) + 1) // 2
+        hyphen = label.find("-") + 1
+        cut = hyphen if hyphen and abs(hyphen - mid) <= 1 else mid
+        halves = label[:cut], label[cut:]
+        bounds = [ge.measure_and_build(word, face, tracking)[1] if word else (0.0, -75.0, 1.0, 0.0) for word in halves]
+        bw0 = bounds[0][2] - bounds[0][0]
+        bw1 = bounds[1][2] - bounds[1][0]
+        base_size = 34.0 if len(owner) <= 10 else (27.0 if len(owner) <= 16 else 22.0)
+        sx = min(
+            base_size / 100.0,
+            (max_wm_total - 2.0) / max(1.0, bw0 + bw1),
+            max_wm_half / max(1.0, max(bw0, bw1)),
+        )
+        sx = max(0.08, sx)
+        size = sx * 100.0
+        size_y = base_size
+        if len(label) <= 12:
+            chunk_lists = [list(halves[0]), list(halves[1])]
+        else:
+            n_tot = 12
+            l0, l1 = len(halves[0]), len(halves[1])
+            n0 = max(1 if l0 else 0, min(l0, round(n_tot * l0 / max(1, l0 + l1))))
+            n1 = max(1 if l1 else 0, min(l1, n_tot - n0))
+            if n0 + n1 > 12 and n0 > 1:
+                n0 = 12 - n1
+            chunk_lists = [_chunk_text(halves[0], n0), _chunk_text(halves[1], n1)]
+        x = _SIG_WM_X0
+        for side, chunks in enumerate(chunk_lists):
+            lo, top, hi, bottom = bounds[side]
+            if not chunks:
+                continue
+            dx3 = _SIG_WINGS[0][0] - _SIG_WM_X0 if side == 0 else _SIG_WINGS[1][0] - x
+            advance = 0.0
+            for ci, chunk in enumerate(chunks):
+                _, (bx, _, _, _), adv = ge.measure_and_build(chunk, face, tracking)
+                px = x + (advance + bx - lo) * sx
+                svg, w = ge.text_use_g(chunk, px, _SIG_WM_BASE, size, c_ink1, glyph_defs, face, tracking, height_px=size_y)
+                advance += adv
+                x1 = px + w
+                if side and ci == len(chunks) - 1:
+                    # Accent cursor bar closes the wordmark; it is part of the last glyph block.
+                    cursor_w = 8.0
+                    bar = round(size_y * .74)
+                    svg += f'<rect x="{x1 + 4:.1f}" y="{_SIG_WM_BASE - bar}" width="4" height="{bar}" fill="{theme.accent}"/>'
+                    x1 += cursor_w
+                add("g", px, _SIG_WM_BASE + top * size_y / 100.0, x1, _SIG_WM_BASE + bottom * size_y / 100.0, svg, dx3)
+            side_w = (hi - lo) * sx
+            if side == 0:
+                wml_display = side_w
+            else:
+                wmr_display = side_w + cursor_w
+            x += side_w + 2.0
+
+    # Two compact rows of parallelogram ribbon bricks: lead band + word bricks, laid out by measured
+    # ink width with uniform seams. The row type scales so every group fits its Act III wing budget.
+    row_groups = _ribbon_row_groups(ribbons)
+
+    wing_w = _SIG_WINGS[0][1] - _SIG_WINGS[0][0] - 4.0  # 4 px air before the centre stage
+    fs = _ribbon_font_size(
+        ge, row_groups, wing_w - wml_display - _SIG_WING_GAP, wing_w - wmr_display - _SIG_WING_GAP, _SIG_FS_MAX, _SIG_FS_MIN,
+    )
+
+    x_rows = _SIG_WM_X0 + wml_display + 2.0 + wmr_display + _SIG_WING_GAP
+    for row, (lbricks, rbricks) in enumerate(row_groups):
+        y = _SIG_RIB_ROWS[row]
+        color_a = theme.accent_alt if row else theme.accent
+        bg = "var(--sc-alt)" if row else "var(--sc-strip-bg)"
+        fg = c_ink1 if row else "var(--sc-strip-fg)"
+        dock3_l = _SIG_WINGS[0][0] + wml_display + _SIG_WING_GAP - x_rows
+        dock3_r0 = _SIG_WINGS[1][0] + wmr_display + _SIG_WING_GAP
+
+        def _band(bx: float, dx3: float, fill: str) -> float:
+            d = f"M{bx:.1f} {y + _SIG_RIB_H:.1f}l{_SIG_RIB_BAND:g}-{_SIG_RIB_H:g}h{_SIG_RIB_BAND:g}l-{_SIG_RIB_BAND:g} {_SIG_RIB_H:g}Z"
+            add("r", bx, y, bx + 2.0 * _SIG_RIB_BAND, y + _SIG_RIB_H, f'<path d="{d}" fill="{fill}"/>', dx3)
+            return bx + 2.0 * _SIG_RIB_BAND + _SIG_RIB_SEAM
+
+        def _word(bx: float, label: str, dx3: float) -> float:
+            bw = _ink_width(ge, label, fs) + 6.5
+            d = f"M{bx:.1f} {y + _SIG_RIB_H:.1f}l4-{_SIG_RIB_H:g}h{bw:.1f}l-4 {_SIG_RIB_H:g}Z"
+            plate = f'<path d="{d}" fill="{bg}"/>'
+            lg, _ = ge.text_use_g(label.upper(), bx + 4.8, y + 10.1, fs, fg, glyph_defs, "bebas", .1, max_w=bw - 6.0, min_condense=.68)
+            add("r", bx, y, bx + bw + 4.0, y + _SIG_RIB_H, plate + lg, dx3)
+            return bx + bw + 4.0 + _SIG_RIB_SEAM
+
+        cur = _band(x_rows, dock3_l, color_a)
+        for lb in lbricks:
+            cur = _word(cur, lb, dock3_l)
+        x_r = cur
+        dock3_r = dock3_r0 - x_r
+        cur = _band(x_r, dock3_r, color_a)
+        for rb in rbricks:
+            cur = _word(cur, rb, dock3_r)
+
+    # Six geometric debris particles ride the persistent top header (always present, never opacity-faded).
+    dust_shapes = ("M0-3 2 0 0 3-2 0Z", "M0-4 1-1 4 0 1 1 0 4-1 1-4 0-1-1Z", "M-3 1l2-3h4L2 1Z")
+    dust_cols = (theme.accent, theme.accent_alt, theme.stage_light)
+    if parts:
+        picks = [min(len(parts) - 1, round(k * (len(parts) - 1) / 5.0)) for k in range(6)]
+        for k, idx in enumerate(picks):
+            p = parts[idx]
+            ox = -1.5 + (k % 3) * 1.5
+            oy = -3.0 + (k % 4) * 1.5
+            dust = (
+                f'<g transform="translate({p.x + ox:.1f} {p.y + oy:.1f})">'
+                f'<path class="dust" fill="{dust_cols[k % 3]}" d="{dust_shapes[k % 3]}"/></g>'
+            )
+            parts[idx] = dataclasses.replace(p, svg=p.svg + dust)
+    return parts, wml_display, wmr_display
+
+
+def _sig_build_data_blocks(
+    owner: str,
+    stats: dict[str, Any],
+    sync_date: dt.date,
+    theme: ThemeSpec,
+    ge: GlyphEngine,
+    glyph_defs: dict[str, str],
+    c_bg: str,
+    c_alt: str,
+    c_ink1: str,
+    c_ink2: str,
+    c_muted: str,
+    c_lv1: str,
+    c_strip_bg: str,
+    c_strip_fg: str,
+    c_streak_fg: str,
+) -> list[_SigDataBlock]:
+    """Build the 42 independent modular data blocks (19 Act I + 11 Act II + 12 Act III)."""
+    blocks: list[_SigDataBlock] = []
+
+    def add(act: int, side: str, bx0: float, by0: float, bx1: float, by1: float, parts_svg: list[str]) -> None:
+        blocks.append(_SigDataBlock(act, side, bx0, by0, bx1, by1, "".join(parts_svg)))
+
+    # ---------- Act I: left bay x=26..398 (19 blocks) ----------
+    bay1_x0, bay1_x1 = _SIG_BAY1
+    grid, matrix_label, c1_s, c2_s, c3_s = build_1y_cadence(stats, sync_date)
+    mx0, my0 = 29.0, 73.0
+    cw, ch, gx, gy = 5.5, 4.5, 1.4, 1.15
+    total_mw = len(grid) * cw + (len(grid) - 1) * gx
+    matrix_h = 7 * ch + 6 * gy
+    g_title_l, _ = _sig_text(ge, glyph_defs, matrix_label, bay1_x0, 65.4, 9.8, c_ink1, "mono", 0.035)
+    add(1, "L", bay1_x0, 57.4, 230.0, 67.2, [g_title_l])
+    g_title_r, w_title_r = _sig_text(ge, glyph_defs, "1Y CADENCE", bay1_x1 - 0.6, 65.4, 8.8, c_muted, "mono", 0.03, align="right")
+    add(1, "L", bay1_x1 - max(60.0, w_title_r + 2.0), 57.4, bay1_x1, 67.2, [g_title_r])
+
+    cluster_sizes = (5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 5, 5)
+    lvl_fills = {0: c_muted, 1: c_lv1, 2: theme.accent_alt, 3: c_ink1, 4: theme.accent}
+    c0 = 0
+    for k, csize in enumerate(cluster_sizes):
+        c1 = min(len(grid), c0 + csize)
+        last_col = c1 - 1
+        x_col_start = mx0 + c0 * (cw + gx)
+        x_col_end = mx0 + last_col * (cw + gx) + cw
+        if k == 0:
+            fx0 = mx0 - 3.0
+        else:
+            prev_right = mx0 + (c0 - 1) * (cw + gx) + cw
+            fx0 = (prev_right + x_col_start) * 0.5
+        if k == len(cluster_sizes) - 1:
+            fx1 = mx0 + total_mw + 3.0
+        else:
+            next_left = mx0 + c1 * (cw + gx)
+            fx1 = (x_col_end + next_left) * 0.5
+        fy0, fy1 = my0 - 3.0, my0 + matrix_h + 3.0
+        c_parts = [
+            f'<rect x="{fx0:.2f}" y="{fy0:.2f}" width="{fx1 - fx0:.2f}" height="{fy1 - fy0:.2f}" fill="{c_bg}"/>',
+            f'<rect x="{fx0:.2f}" y="{fy0:.2f}" width="{fx1 - fx0:.2f}" height="1.2" fill="{c_ink1}"/>',
+            f'<rect x="{fx0:.2f}" y="{fy1 - 1.2:.2f}" width="{fx1 - fx0:.2f}" height="1.2" fill="{c_ink1}"/>',
+        ]
+        if k == 0:
+            c_parts.append(f'<rect x="{fx0:.2f}" y="{fy0:.2f}" width="1.2" height="{fy1 - fy0:.2f}" fill="{c_ink1}"/>')
+        if k == len(cluster_sizes) - 1:
+            c_parts.append(f'<rect x="{fx1 - 1.2:.2f}" y="{fy0:.2f}" width="1.2" height="{fy1 - fy0:.2f}" fill="{c_ink1}"/>')
+        lvl_cmds: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: [], 4: []}
+        for col_i in range(c0, c1):
+            cx = mx0 + col_i * (cw + gx)
+            for row_i, lv in enumerate(grid[col_i]):
+                if lv < 0:
+                    continue
+                cy = my0 + row_i * (ch + gy)
+                if lv == 0:
+                    lvl_cmds[0].append(f"M{cx + 1.9:.1f} {cy + 1.4:.1f}h2v2h-2z")
+                else:
+                    lvl_cmds[lv].append(f"M{cx:.1f} {cy:.1f}h{cw:.1f}v{ch:.1f}h-{cw:.1f}z")
+        for lv, cmds in lvl_cmds.items():
+            if cmds:
+                c_parts.append(f'<path fill="{lvl_fills[lv]}" d="{"".join(cmds)}"/>')
+        add(1, "L", fx0, fy0, fx1, fy1, c_parts)
+        c0 = c1
+
+    bar_y, bar_h = 122.5, 18.0
+    bar_specs = [
+        (26.0, 118.0, c_strip_bg, c1_s, c_strip_fg, "left", 0.02),
+        (144.0, 118.0, c_strip_bg, c2_s, c_streak_fg, "left", 0.02),
+        (262.0, bay1_x1 - 262.0, theme.accent, c3_s, "#F7F8FC", "center", 0.02),
+    ]
+    for bx, bw, bfill, label_s, tfill, align, trk in bar_specs:
+        if align == "center":
+            gt, _ = _sig_text(ge, glyph_defs, label_s, bx + bw * 0.5, bar_y + 12.4, 9.2, tfill, "mono", trk, align="center", max_w=bw - 10.0)
+        else:
+            gt, _ = _sig_text(ge, glyph_defs, label_s, bx + 7.0, bar_y + 12.4, 8.8, tfill, "mono", trk, max_w=bw - 12.0)
+        add(1, "L", bx, bar_y, bx + bw, bar_y + bar_h, [
+            f'<rect x="{bx:.1f}" y="{bar_y:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" fill="{bfill}"/>', gt,
+        ])
+
+    foot_y_line, foot_base = 151.0, 166.2
+    ft_left, w_ft_l = _sig_text(ge, glyph_defs, f"GITHUB.COM/{owner.upper()}", bay1_x0, foot_base, 8.8, c_ink2, "mono", 0.03, max_w=180.0)
+    ft_right, w_ft_r = _sig_text(
+        ge, glyph_defs, sync_date.strftime("DAILY SYNC · UTC %Y.%m.%d"), bay1_x1 - 0.6, foot_base, 8.4, c_muted, "mono", 0.025,
+        align="right", max_w=bay1_x1 - bay1_x0 - 232.0,
+    )
+    ft_l_w = max(120.0, min(184.0, w_ft_l + 6.0))
+    ft_r_w = max(120.0, min(bay1_x1 - bay1_x0 - 232.0, w_ft_r + 6.0))
+    add(1, "L", bay1_x0, foot_y_line, bay1_x0 + ft_l_w, 170.5, [
+        f'<rect x="{bay1_x0:.1f}" y="{foot_y_line:.1f}" width="{ft_l_w:.1f}" height="1.2" fill="{c_ink1}"/>',
+        ft_left,
+    ])
+    add(1, "L", bay1_x1 - ft_r_w, foot_y_line, bay1_x1, 170.5, [
+        f'<rect x="{bay1_x1 - ft_r_w:.1f}" y="{foot_y_line:.1f}" width="{ft_r_w:.1f}" height="1.2" fill="{c_ink1}"/>',
+        ft_right,
+    ])
+
+    # ---------- Act II: right bay x=306..652 (2 title + 8 repo + 1 footer = 11 blocks) ----------
+    g2_title_l, _ = _sig_text(ge, glyph_defs, "FEATURED REPOSITORIES", 306.0, 65.2, 8.8, c_ink2, "mono", 0.045, max_w=240.0)
+    add(2, "R", 306.0, 57.0, 520.0, 67.0, [g2_title_l])
+    g2_title_r, _ = _sig_text(ge, glyph_defs, "IMPACT", 651.4, 65.2, 8.8, theme.accent, "mono", 0.045, align="right", max_w=90.0)
+    add(2, "R", 600.0, 57.0, 652.0, 67.0, [g2_title_r])
+
+    raw_repos = [
+        r for r in (stats.get("top_repos") or [])
+        if str(r.get("name") or "").lower() != owner.lower()
+    ][:2]
+    while len(raw_repos) < 2:
+        raw_repos.append({"name": "—", "stars": 0, "forks": 0, "pushed_at": "", "language": "—", "description": ""})
+    max_stars = max(1, max(int(r.get("stars") or 0) for r in raw_repos))
+    bay2_x0 = 306.0
+    tx2, rx2 = 313.6, 651.4
+    for idx, r in enumerate(raw_repos):
+        y0 = 73.0 + idx * 35.0
+        is_top = idx == 0
+        st_val = int(r.get("stars") or 0)
+        fk_val = int(r.get("forks") or 0)
+        size_st = 14.8 if is_top else 13.8
+        col_st = theme.accent if is_top else c_ink1
+        g_st, w_st = _sig_text(ge, glyph_defs, fmt_compact(st_val), rx2, y0 + 12.0, size_st, col_st, "bebas", align="right")
+        st_cx = rx2 - w_st - 6.2
+        star_el = star_poly(st_cx, y0 + 7.2, 4.0, 1.55, theme.accent if is_top else c_muted)
+        m_left = st_cx - 5.2
+        b_parts = [star_el, g_st]
+        b_left = rx2 - w_st - 6.2
+        if fk_val > 0:
+            fk_r = m_left - 7.0
+            g_fk, w_fk = _sig_text(ge, glyph_defs, fmt_compact(fk_val), fk_r, y0 + 11.8, 13.0, c_ink2, "bebas", align="right")
+            fk_cx = fk_r - w_fk - 5.4
+            fork_el = f'<g transform="translate({fk_cx:.1f} {y0 + 7.2:.1f}) scale(0.72) translate({-fk_cx:.1f} {-(y0 + 7.2):.1f})">{fork_icon(fk_cx, y0 + 7.2, c_muted)}</g>'
+            b_parts.extend([fork_el, g_fk])
+            b_left = min(b_left, fk_cx - 5.4)
+            m_left = fk_cx - 5.2
+        lang = str(r.get("language") or "CODE").upper()
+        pushed = (str(r.get("pushed_at") or ""))[:7].replace("-", ".") or "—"
+        meta_tag = f"{lang} · {pushed}"
+        g_mt, w_mt = _sig_text(
+            ge, glyph_defs, meta_tag, m_left - 7.5, y0 + 10.4, 7.5, c_muted, "mono", 0.015,
+            align="right", max_w=104.0,
+        )
+        b_parts.append(g_mt)
+        meta_left = m_left - 7.5 - w_mt
+        b_left = min(b_left, meta_left)
+        title_max_w = max(58.0, meta_left - 7.0 - tx2)
+        raw_name = str(r.get("name") or "—").upper()
+        g_name, w_name = _sig_text(
+            ge, glyph_defs, raw_name, tx2, y0 + 12.4, 14.2 if is_top else 13.4, c_ink1, "bebas",
+            0.025, max_w=title_max_w, min_condense=0.72,
+        )
+        bar_col = theme.accent if is_top else c_ink1
+        a_parts = [
+            f'<rect x="{bay2_x0:.1f}" y="{y0:.1f}" width="3.4" height="30.0" fill="{bar_col}"/>',
+            g_name,
+        ]
+        add(2, "R", bay2_x0, y0, min(rx2, tx2 + max(w_name, 1.0) + 1.0), y0 + 30.0, a_parts)
+        add(2, "R", max(bay2_x0, b_left), y0 + 0.5, rx2, y0 + 14.0, b_parts)
+
+        desc = " ".join(str(r.get("description") or "").split())
+        if not desc or not ge.can_render_all(desc):
+            desc = "—" if str(r.get("name") or "—") == "—" else "Public source repository"
+        has_cjk = any(ord(ch) >= 0x2E80 for ch in desc)
+        g_desc, _ = _sig_text(
+            ge, glyph_defs, desc, tx2, y0 + 22.4, 8.6 if has_cjk else 7.8, c_ink2, "mono",
+            0.015 if has_cjk else 0.01, max_w=rx2 - tx2, min_condense=0.84,
+        )
+        add(2, "R", tx2, y0 + 14.8, rx2, y0 + 25.2, [g_desc])
+
+        bar_w = rx2 - tx2
+        ratio = (math.log1p(st_val) / math.log1p(max_stars)) if st_val > 0 else 0.08
+        fill_w = max(8.0, round(bar_w * ratio, 1))
+        d_parts = [
+            f'<rect x="{tx2:.1f}" y="{y0 + 26.6:.1f}" width="{bar_w:.1f}" height="2.8" fill="{c_alt}"/>',
+            f'<rect x="{tx2:.1f}" y="{y0 + 26.6:.1f}" width="{fill_w:.1f}" height="2.8" fill="{theme.accent if is_top else c_ink1}"/>',
+        ]
+        add(2, "R", tx2, y0 + 26.2, rx2, y0 + 29.8, d_parts)
+
+    line_l, _ = _sig_text(ge, glyph_defs, f"GITHUB.COM/{owner.upper()}", 306.0, 165.6, 8.4, c_ink2, "mono", 0.03, max_w=168.0)
+    date2 = sync_date.strftime("DAILY SYNC · UTC %Y.%m.%d")
+    g_date2, _ = _sig_text(ge, glyph_defs, date2, 651.4, 165.6, 8.2, c_muted, "mono", 0.025, align="right", max_w=172.0)
+    add(2, "R", 306.0, 149.0, 652.0, 170.0, [
+        f'<rect x="306.0" y="149.0" width="345.4" height="1.2" fill="{c_ink1}"/>',
+        line_l, g_date2,
+    ])
+
+    # ---------- Act III: left wing x=24..186 (6 blocks) + right wing x=494..656 (6 blocks) = 12 blocks ----------
+    raw_langs = list(stats.get("languages") or [])[:4]
+    total_w_bytes = sum(int(v) for _, v in raw_langs) or 1
+    norm_langs = [(str(k).upper(), (int(v) * 100.0) / total_w_bytes) for k, v in raw_langs]
+    while len(norm_langs) < 4:
+        norm_langs.append(("—", 0.0))
+    max_pct = max(1.0, max(p for _, p in norm_langs))
+    seg_cols = [theme.accent, c_ink1, theme.accent_alt, c_muted]
+    lx0, lx1 = 24.0, 186.0
+    bay_l_w = lx1 - lx0
+    g_l_title, _ = _sig_text(ge, glyph_defs, "LANGUAGE SPECTRUM", lx0, 65.2, 8.4, c_ink1, "mono", 0.035, max_w=bay_l_w)
+    add(3, "L", lx0, 57.0, lx1, 67.0, [g_l_title])
+    for idx, (lname, pct) in enumerate(norm_langs):
+        ry = 74.0 + idx * 17.6
+        row_base = ry + 8.0
+        pct_s = f"{pct:.1f}%" if pct < 10.0 else f"{round(pct):.0f}%"
+        g_pct, w_pct = _sig_text(ge, glyph_defs, pct_s, lx1, row_base, 10.4, theme.accent if idx == 0 else c_ink1, "bebas", align="right", max_w=38.0)
+        name_max = max(28.0, lx1 - w_pct - 4.0 - (lx0 + 9.0))
+        g_lang, _ = _sig_text(ge, glyph_defs, lname, lx0 + 9.0, row_base, 10.2, c_ink1, "bebas", 0.03, max_w=name_max)
+        swatch = f'<rect x="{lx0:.1f}" y="{ry + 1.2:.1f}" width="5.2" height="5.2" fill="{seg_cols[idx]}"/>'
+        bar_track_y = ry + 10.8
+        b_fill = round(bay_l_w * (pct / max_pct), 1) if pct > 0 else 0.0
+        row_parts = [
+            swatch, g_lang, g_pct,
+            f'<rect x="{lx0:.1f}" y="{bar_track_y:.1f}" width="{bay_l_w:.1f}" height="3.4" fill="{c_alt}"/>',
+        ]
+        if b_fill > 0:
+            row_parts.append(f'<rect x="{lx0:.1f}" y="{bar_track_y:.1f}" width="{b_fill:.1f}" height="3.4" fill="{theme.accent if idx == 0 else c_ink1}"/>')
+        add(3, "L", lx0, ry, lx1, bar_track_y + 3.8, row_parts)
+    g_l_foot, _ = _sig_text(ge, glyph_defs, f"GITHUB.COM/{owner.upper()}", lx0, 164.6, 8.0, c_ink2, "mono", 0.03, max_w=bay_l_w)
+    add(3, "L", lx0, 149.0, lx1, 169.5, [
+        f'<rect x="{lx0:.1f}" y="149.0" width="{bay_l_w:.1f}" height="1.2" fill="{c_ink1}"/>', g_l_foot,
+    ])
+
+    rx0, rx1 = 494.0, 656.0
+    bay_r_w = rx1 - rx0
+    g_r_title, _ = _sig_text(ge, glyph_defs, "GLOBAL METRICS", rx0, 65.2, 8.4, c_ink1, "mono", 0.035, max_w=bay_r_w - 26.0)
+    ticks_r = build_slash_ticks(rx1 - 20.0, 57.6, 3, 4.4, 6.6, 2.2, theme.accent, 1.7)
+    add(3, "R", rx0, 57.0, rx1, 67.0, [g_r_title, ticks_r])
+    sig_metrics = [
+        ("TOTAL STARS", fmt_num(int(stats.get("stars") or 0)), theme.accent),
+        ("SOURCE REPOS", fmt_num(int(stats.get("own_repos") or stats.get("repos") or 0)), c_ink1),
+        ("TOTAL FORKS", fmt_num(int(stats.get("total_forks") or 0)), c_ink1),
+        ("FOLLOWERS", fmt_num(int(stats.get("followers") or 0)), c_ink1),
+    ]
+    col_w = (bay_r_w - 8.0) * 0.5
+    for idx, (mlbl, mval, mcol) in enumerate(sig_metrics):
+        cx_m = rx0 if (idx % 2 == 0) else (rx0 + col_w + 8.0)
+        cy_m = 73.0 if (idx < 2) else 110.0
+        g_lbl, _ = _sig_text(ge, glyph_defs, mlbl, cx_m, cy_m + 9.2, 7.0, c_ink2, "mono", 0.025, max_w=col_w)
+        g_val, _ = _sig_text(ge, glyph_defs, mval, cx_m + col_w - 0.5, cy_m + 26.4, 18.0, mcol, "bebas", 0.01, align="right", max_w=col_w)
+        add(3, "R", cx_m, cy_m, cx_m + col_w, cy_m + 30.0, [
+            f'<rect x="{cx_m:.1f}" y="{cy_m:.1f}" width="{col_w:.1f}" height="1.4" fill="{theme.accent if idx == 0 else c_ink1}"/>',
+            g_lbl, g_val,
+        ])
+    date3 = sync_date.strftime("DAILY SYNC · UTC %Y.%m.%d")
+    g_r_foot, _ = _sig_text(ge, glyph_defs, date3, rx1 - 0.5, 164.6, 7.8, c_muted, "mono", 0.025, align="right", max_w=bay_r_w)
+    add(3, "R", rx0, 149.0, rx1, 169.5, [
+        f'<rect x="{rx0:.1f}" y="149.0" width="{bay_r_w:.1f}" height="1.2" fill="{c_ink1}"/>', g_r_foot,
+    ])
+    return blocks
+
+
+_SIG_CYCLE_MS = 13500
+_SIG_ACT_MS = 4500
+_SIG_HOLD_MS = 3900
+_SIG_TRANS_MS = 600
+_SIG_T1_MS = 3900
+_SIG_T2_MS = 8400
+_SIG_T3_MS = 12900
+
+_SIG_CAT_PATHS: tuple[list[list[float]], ...] = (
+    [[543.0, 86.0], [512.0, 92.0], [450.0, 98.0], [370.0, 96.0], [290.0, 88.0], [205.0, 79.0]],
+    [[205.0, 79.0], [220.0, 84.0], [255.0, 82.0], [290.0, 74.0], [320.0, 76.0], [344.0, 75.0]],
+    [[344.0, 75.0], [368.0, 70.0], [420.0, 63.0], [475.0, 68.0], [515.0, 78.0], [543.0, 86.0]],
+)
+
+
+def _sig_capsule_flow(px: float, py: float, act: int, u: float) -> tuple[float, float, float, float]:
+    """2D multi-circle capsule (head + torso/pounce paw + tail wake) repulsion streamline field."""
+    heads = _SIG_CAT_PATHS[act]
+    times = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+    uu = max(0.0, min(1.0, u))
+    hx, hy = heads[0]
+    for i in range(len(times) - 1):
+        if times[i] <= uu <= times[i + 1]:
+            seg = max(1e-6, times[i + 1] - times[i])
+            rr = (uu - times[i]) / seg
+            a, b = heads[i], heads[i + 1]
+            hx = a[0] + (b[0] - a[0]) * rr
+            hy = a[1] + (b[1] - a[1]) * rr
+            break
+    i0 = min(len(heads) - 1, max(0, int(uu * (len(heads) - 1) - 0.5)))
+    i1 = min(len(heads) - 1, i0 + 1)
+    vx = heads[i1][0] - heads[i0][0]
+    vy = heads[i1][1] - heads[i0][1]
+    vl = math.hypot(vx, vy)
+    if vl < 1e-3:
+        vx, vy, vl = 1.0, 0.0, 1.0
+    dxn, dyn = vx / vl, vy / vl
+    segs = [
+        (hx, hy, hx, hy, 44.0),
+        (hx - 10.0 * dxn, hy + 34.0, hx + 58.0 * dxn, hy + 26.0, 35.0),
+        (hx - 38.0 * dxn, hy + 22.0, hx - 84.0 * dxn - 14.0 * dyn, hy + 10.0 + 18.0 * dxn, 26.0),
+    ]
+    fx = fy = torque = stretch = 0.0
+    for ax, ay, bx, by, rad in segs:
+        abx, aby = bx - ax, by - ay
+        ab2 = abx * abx + aby * aby
+        if ab2 < 1e-6:
+            cx, cy = ax, ay
+        else:
+            tt = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / ab2))
+            cx, cy = ax + abx * tt, ay + aby * tt
+        rx, ry = px - cx, py - cy
+        dist = math.hypot(rx, ry)
+        if dist < 1e-4:
+            nx, ny, dist = 0.0, -1.0, 1e-4
+        else:
+            nx, ny = rx / dist, ry / dist
+        surface = max(0.0, dist - rad)
+        infl = math.exp(-0.5 * (surface / 150.0) ** 2)
+        if surface <= 0.0:
+            infl = 1.15
+        along = nx * dxn + ny * dyn
+        cross = nx * dyn - ny * dxn
+        push = infl * (1.0 + 0.42 * along)
+        tang_x, tang_y = -ny, nx
+        swirl = 0.60 * cross
+        amp = 30.0 * push
+        fx += amp * (nx + tang_x * swirl * 0.55)
+        fy += amp * (ny + tang_y * swirl * 0.55)
+        torque += infl * (11.0 * math.tanh(2.0 * cross) + 2.8 * along)
+        stretch += infl * (0.15 * (0.5 + 0.5 * math.cos(2.0 * math.atan2(ny, nx) - math.atan2(dyn, dxn))) - 0.03)
+    far = 1.0 / (1.0 + ((px - hx) ** 2 + (py - hy) ** 2) / (240.0 ** 2))
+    fx += 5.5 * far * dxn
+    fy += (-6.5 if uu < 0.55 else 5.5) * far * (1.0 - 0.35 * uu)
+    torque += -6.5 * far * (1.0 - uu)
+    stretch += 0.03 * far * math.cos(2.0 * uu * math.pi)
+    return fx, fy, max(-24.0, min(24.0, torque)), max(-0.16, min(0.20, stretch))
+
+
+def _fmt_sig_pct(t_ms: float) -> str:
+    pct = (t_ms / _SIG_CYCLE_MS) * 100.0
+    if abs(pct) < 1e-6:
+        return "0%"
+    if abs(pct - 100.0) < 1e-6:
+        return "100%"
+    return f"{pct:.2f}".rstrip("0").rstrip(".") + "%"
+
+
+def _merge_stops(stops: list[tuple[float, str]]) -> list[tuple[list[float], str]]:
+    stops.sort(key=lambda x: x[0])
+    merged: list[tuple[list[float], str]] = []
+    for t, tf in stops:
+        if merged and merged[-1][1] == tf:
+            if t - merged[-1][0][-1] > 1e-6:
+                merged[-1][0].append(t)
+        else:
+            if merged and t - merged[-1][0][-1] <= 1e-6:
+                merged[-1] = ([t], tf)
+            else:
+                merged.append(([t], tf))
+    return merged
+
+
+def _sig_header_keyframes(parts: list[_SigHeaderPart]) -> tuple[list[str], list[str]]:
+    kf_css: list[str] = []
+    animation_names: list[str] = []
+    events = (
+        (_SIG_T1_MS, 4500.0, 0, 1, False, _SIG_T2_MS),
+        (_SIG_T2_MS, 9000.0, 1, 2, False, _SIG_T3_MS),
+        (_SIG_T3_MS, 13500.0, 2, 0, True, 13500.0),
+    )
+    for idx, part in enumerate(parts):
+        docks = part.docks
+        stops: list[tuple[float, str]] = [(0.0, _id_rest_transform(docks[0])), (_SIG_T1_MS, _id_rest_transform(docks[0]))]
+        for t_start, settle_t, a, nxt, is_last, next_hold in events:
+            offs = ((160.0, 0.48, 1.0), (400.0, 1.08, 0.45)) if is_last else ((180.0, 0.42, 1.0), (470.0, 1.10, 0.45))
+            for off, sp, dec in offs:
+                t_abs = t_start + off
+                base = docks[a] + (docks[nxt] - docks[a]) * sp
+                fx, fy, ang, st = _sig_capsule_flow(part.x + base, part.y, a, min(1.0, off / _SIG_TRANS_MS))
+                # The header roams the pop-out layer above the frame; soft-limit every block so its ink
+                # (and the spark riding it) never crosses the canvas skyline.
+                dx, dy = _bounded_shift(part.box, base + fx * dec, fy * dec * _INK_LIFT, ang * dec, 1.0 + st * dec, _SIG_POP_BOUNDS)
+                stops.append((t_abs, _sig_matrix(dx, dy, ang * dec, 1.0 + st * dec)))
+            stops.append((settle_t, _id_rest_transform(docks[nxt])))
+            if not is_last:
+                stops.append((next_hold, _id_rest_transform(docks[nxt])))
+        merged = _merge_stops(stops)
+        frames = "".join(
+            f'{",".join(_fmt_sig_pct(t) for t in ts)}{{transform:{tf}}}' for ts, tf in merged
+        )
+        name = f"h{idx}"
+        kf_css.append(f"    @keyframes {name}{{{frames}}}")
+        animation_names.append(name)
+    return kf_css, animation_names
+
+
+def _sig_data_keyframes(blocks: list[_SigDataBlock]) -> tuple[list[str], list[str]]:
+    kf_css: list[str] = []
+    names: list[str] = []
+    for i, b in enumerate(blocks):
+        cx, cy = b.pivot
+        h1 = lambda s: 0.5 + 0.5 * math.sin(s + i * 1.731)
+        stops: list[tuple[float, str, float]] = []
+        if b.act == 1:
+            wave = max(0.0, min(1.0, (_SIG_BAY1[1] - cx) / (_SIG_BAY1[1] - _SIG_BAY1[0])))
+            hit = _SIG_T1_MS + 20.0 + wave * 240.0
+            imp_t = hit + 85.0
+            exit_t = hit + 215.0
+            vx, vy = cx - (_SIG_BAY1[1] + 2.0), (cy - 92.0) * 1.3
+            vl = math.hypot(vx, vy) or 1.0
+            amp = 54.0 + 16.0 * h1(1.3)
+            extra_y = 13.0 if vy >= 0 else -13.0
+            if abs(vy) < 1e-6:
+                extra_y = 13.0 if i % 2 == 0 else -13.0
+            sdx, sdy = (vx / vl) * amp - 10.0, (vy / vl) * amp * 1.15 + extra_y
+            ang = -15.0 + 30.0 * h1(2.3)
+            if abs(ang) < 7.0:
+                ang = 7.0 if i % 2 == 0 else -7.0
+            st = 1.10 + 0.08 * h1(0.7)
+            order = max(0.0, min(1.0, (cx - _SIG_BAY1[0]) / (_SIG_BAY1[1] - _SIG_BAY1[0])))
+            delay = order * 120.0
+            start = _SIG_T3_MS + 30.0 + delay
+            over = start + 160.0
+            settle = start + 300.0
+            edx = -30.0 - 8.0 * h1(0.9)
+            edy = 14.0 * (h1(2.2) - 0.5) * 2.0
+            start_tf = _sig_matrix(edx, edy, 0.0, 1.0)
+            over_tf = _sig_matrix(-0.16 * edx, -0.16 * edy, 10.0 * (h1(1.7) - 0.5), 1.05)
+            stops = [
+                (0.0, "translate(0px)", 1.0),
+                (hit, "translate(0px)", 1.0),
+                (imp_t, _sig_matrix(sdx * 0.62, sdy * 0.62, ang * 0.65, 1.0 + (st - 1.0) * 0.7), 1.0),
+                (exit_t, _sig_matrix(sdx * 2.15, sdy * 1.9, ang * 1.8, 1.22), 0.0),
+                (start, start_tf, 0.0),
+                (over, over_tf, 1.0),
+                (settle, "translate(0px)", 1.0),
+                (13500.0, "translate(0px)", 1.0),
+            ]
+        elif b.act == 2:
+            delay = ((652.0 - cx) / 346.0) * 110.0
+            start = _SIG_T1_MS + 20.0 + delay
+            over = start + 170.0
+            settle = start + 340.0
+            edx = 30.0 + 8.0 * h1(0.8)
+            edy = 14.0 * (h1(2.4) - 0.5) * 2.0
+            start_tf = _sig_matrix(edx, edy, 0.0, 1.0)
+            over_tf = _sig_matrix(-0.16 * edx, -0.16 * edy, 10.0 * (h1(1.6) - 0.5), 1.05)
+            delay2 = 10.0 + min(140.0, max(0.0, (cx - 306.0) / 346.0 * 95.0) + abs(cy - 95.0) * 0.32)
+            hit2 = _SIG_T2_MS + delay2
+            imp2 = hit2 + 90.0
+            exit2 = hit2 + 235.0
+            vx, vy = cx - 330.0, (cy - 90.0) * 1.2
+            vl = math.hypot(vx, vy) or 1.0
+            amp = 56.0 + 18.0 * h1(1.4)
+            extra_y = 12.0 if vy >= 0 else -12.0
+            if abs(vy) < 1e-6:
+                extra_y = 12.0 if i % 2 == 0 else -12.0
+            sdx, sdy = (vx / vl) * amp, (vy / vl) * amp + extra_y
+            ang2 = 22.0 * (h1(1.9) - 0.5)
+            if abs(ang2) < 7.0:
+                ang2 = 7.0 if i % 2 == 0 else -7.0
+            st2 = 1.10 + 0.06 * h1(0.7)
+            stops = [
+                (0.0, "translate(0px)", 0.0),
+                (start, start_tf, 0.0),
+                (over, over_tf, 1.0),
+                (settle, "translate(0px)", 1.0),
+                (_SIG_T2_MS, "translate(0px)", 1.0),
+                (hit2, "translate(0px)", 1.0),
+                (imp2, _sig_matrix(sdx * 0.62, sdy * 0.62, ang2 * 0.65, 1.0 + (st2 - 1.0) * 0.7), 1.0),
+                (exit2, _sig_matrix(sdx * 2.1, sdy * 1.95, ang2 * 1.8, 1.20), 0.0),
+                (8980.0, "translate(0px)", 0.0),
+                (13500.0, "translate(0px)", 0.0),
+            ]
+        else:
+            is_left = b.side == "L"
+            if is_left:
+                delay = (186.0 - cx) / 162.0 * 70.0
+                edx = -30.0 - 8.0 * h1(0.8)
+                delay3 = (186.0 - cx) / 162.0 * 80.0
+                vx, vy = cx - 180.0, (cy - 88.0) * 1.1
+            else:
+                delay = (cx - 494.0) / 162.0 * 70.0
+                edx = 30.0 + 8.0 * h1(0.8)
+                delay3 = (cx - 494.0) / 162.0 * 100.0
+                vx, vy = cx - 410.0, (cy - 88.0) * 1.1
+            edy = 12.0 * (h1(2.4) - 0.5) * 2.0
+            start = _SIG_T2_MS + 20.0 + delay
+            over = start + 170.0
+            settle = start + 330.0
+            start_tf = _sig_matrix(edx, edy, 0.0, 1.0)
+            over_tf = _sig_matrix(-0.16 * edx, -0.16 * edy, 10.0 * (h1(1.6) - 0.5), 1.05)
+            hit = _SIG_T3_MS + 30.0 + delay3
+            imp_t = hit + 90.0
+            exit_t = hit + 235.0
+            vl = math.hypot(vx, vy) or 1.0
+            amp = 50.0 + 14.0 * h1(1.4)
+            extra_y = 11.0 if vy >= 0 else -11.0
+            if abs(vy) < 1e-6:
+                extra_y = 11.0 if i % 2 == 0 else -11.0
+            sdx, sdy = (vx / vl) * amp, (vy / vl) * amp + extra_y
+            ang = 20.0 * (h1(1.9) - 0.5)
+            if abs(ang) < 7.0:
+                ang = 7.0 if i % 2 == 0 else -7.0
+            st = 1.10 + 0.06 * h1(0.7)
+            stops = [
+                (0.0, "translate(0px)", 0.0),
+                (start, start_tf, 0.0),
+                (over, over_tf, 1.0),
+                (settle, "translate(0px)", 1.0),
+                (_SIG_T3_MS, "translate(0px)", 1.0),
+                (hit, "translate(0px)", 1.0),
+                (imp_t, _sig_matrix(sdx * 0.62, sdy * 0.62, ang * 0.65, 1.0 + (st - 1.0) * 0.7), 1.0),
+                (exit_t, _sig_matrix(sdx * 2.1, sdy * 1.95, ang * 1.8, 1.20), 0.0),
+                (13420.0, "translate(0px)", 0.0),
+                (13500.0, "translate(0px)", 0.0),
+            ]
+        stops.sort(key=lambda x: x[0])
+        merged: list[tuple[list[float], str, float]] = []
+        for t_ms, tf, op in stops:
+            if merged and merged[-1][1] == tf and abs(merged[-1][2] - op) < 1e-6:
+                if t_ms - merged[-1][0][-1] > 1e-6:
+                    merged[-1][0].append(t_ms)
+            else:
+                if merged and t_ms - merged[-1][0][-1] <= 1e-6:
+                    merged[-1] = ([t_ms], tf, op)
+                else:
+                    merged.append(([t_ms], tf, op))
+        frames = "".join(
+            f'{",".join(_fmt_sig_pct(t) for t in ts)}{{transform:{tf};opacity:{op:g}}}' for ts, tf, op in merged
+        )
+        name = f"b{i}"
+        kf_css.append(f"    @keyframes {name}{{{frames}}}")
+        names.append(name)
+    return kf_css, names
+
+
+def _sig_bg_wipe_kf(act: int) -> str:
+    total = float(_SIG_CYCLE_MS)
+    hidden_poly = "polygon(118% 0%,130% 0%,118% 100%,106% 100%)"
+    def poly_at(e: float) -> str:
+        x_top = 118.0 - 134.0 * e
+        x_bot = 118.0 - 146.0 * e
+        return f"polygon({x_top:.2f}% 0%,130% 0%,118% 100%,{x_bot:.2f}% 100%)"
+    def ease(u: float) -> float:
+        return u * u * (3.0 - 2.0 * u)
+    pts: list[tuple[float, str]] = []
+    if act == 1:
+        pts.append((0.0, poly_at(1.0)))
+        pts.append((_SIG_T1_MS, poly_at(1.0)))
+        for k in range(1, 13):
+            u = k / 12.0
+            pts.append((_SIG_T1_MS + u * 500.0, poly_at(1.0 - ease(u))))
+        pts.append((_SIG_T3_MS, hidden_poly))
+        for k in range(1, 13):
+            u = k / 12.0
+            pts.append((_SIG_T3_MS + u * 600.0, poly_at(ease(u))))
+        pts.append((total, poly_at(1.0)))
+    elif act == 2:
+        pts.append((0.0, hidden_poly))
+        pts.append((_SIG_T1_MS, hidden_poly))
+        for k in range(1, 13):
+            u = k / 12.0
+            pts.append((_SIG_T1_MS + u * 500.0, poly_at(ease(u))))
+        pts.append((_SIG_T2_MS, poly_at(1.0)))
+        for k in range(1, 13):
+            u = k / 12.0
+            pts.append((_SIG_T2_MS + u * 500.0, poly_at(1.0 - ease(u))))
+        pts.append((total, hidden_poly))
+    else:
+        pts.append((0.0, hidden_poly))
+        pts.append((_SIG_T2_MS, hidden_poly))
+        for k in range(1, 13):
+            u = k / 12.0
+            pts.append((_SIG_T2_MS + u * 500.0, poly_at(ease(u))))
+        pts.append((_SIG_T3_MS, poly_at(1.0)))
+        for k in range(1, 13):
+            u = k / 12.0
+            pts.append((_SIG_T3_MS + u * 500.0, poly_at(1.0 - ease(u))))
+        pts.append((total, hidden_poly))
+    pts.sort(key=lambda x: x[0])
+    out: list[tuple[list[float], str]] = []
+    for t, p in pts:
+        if out and out[-1][1] == p:
+            if t - out[-1][0][-1] > 1e-6:
+                out[-1][0].append(t)
+        else:
+            if out and t - out[-1][0][-1] <= 1e-6:
+                out[-1] = ([t], p)
+            else:
+                out.append(([t], p))
+    return " ".join(
+        f'{",".join(_fmt_sig_pct(t) for t in ts)} {{ clip-path: {p}; }}' for ts, p in out
+    )
+
+
 def build_signature_svg(
     owner: str,
     variant_id: str,
@@ -2309,15 +3269,24 @@ def build_signature_svg(
     cjk_font_path: str | None = None,
     char_dir_override: Path | None = None,
 ) -> str:
-    """Build a 680x180 3-act 2.5D Pop-Out animated Constructivist GitHub signature SVG (auto/light/dark card theme)."""
+    """Build a 680x180 full-card 3-act 2.5D particle-block signature SVG."""
     if signature_theme not in ("auto", "light", "dark"):
         raise ValueError(f"signature_theme must be 'auto', 'light', or 'dark', got {signature_theme!r}")
     theme = THEMES[variant_id]
     cdir = char_dir_override or (CHARS_DIR / variant_id)
-    hdir = cdir / "holds"
     sig_dir = cdir / "sig_cels"
-    if not (hdir / "p1.webp").is_file():
-        raise FileNotFoundError(f"Missing pre-baked character hold assets in {hdir}")
+    sig_meta_p = sig_dir / "meta.json"
+    if not sig_meta_p.is_file():
+        raise FileNotFoundError(f"Missing pre-baked full-card signature assets in {sig_dir}")
+    sig_meta: dict[str, list[float]] = json.loads(sig_meta_p.read_text(encoding="utf-8"))
+    needed_keys = ("s1", "s2_body", "s2_crystal", "s3")
+    for hk in needed_keys:
+        if hk not in sig_meta or not (sig_dir / f"{hk}.webp").is_file():
+            raise FileNotFoundError(f"Missing pre-baked signature layer {hk!r} in {sig_dir}")
+    sv1_files = sorted(sig_dir.glob("sv1_*.webp"))
+    n_sig_trans = len(sv1_files)
+    if n_sig_trans == 0:
+        raise FileNotFoundError(f"Missing pre-baked transition cels sv1_*.webp in {sig_dir}")
 
     ge = GlyphEngine(ATLAS_PATH, cjk_font_path=cjk_font_path)
     candidate_texts = [owner, str(stats.get("bio") or "")]
@@ -2349,288 +3318,83 @@ def build_signature_svg(
     c_streak_fg = "var(--sc-streak-fg)"
     c_border = "var(--sc-border)"
 
-    # 2.5D Pop-Out Card Geometry:
-    # Outer SVG viewport is 680x180 (transparent sky y=0..18 & right margin x=672..680);
-    # Card frame occupies x=1.5..672.0, y=18.0..178.5 (670.5 x 160.5); left telemetry spans full standard width
-    # x=18..422 (ribbons ..442), letting the top-layer character naturally overlap across the frame & edge!
+    ribbons = derive_ribbons(cfg, stats, ge)
+    glyph_defs: dict[str, str] = {}
+    header_parts, _wml, _wmr = _sig_build_header(
+        owner, cfg, theme, ge, glyph_defs, ribbons, c_ink1, c_ink2, c_muted,
+    )
+    blocks = _sig_build_data_blocks(
+        owner, stats, sync_date, theme, ge, glyph_defs,
+        c_bg, c_alt, c_ink1, c_ink2, c_muted, c_lv1, c_strip_bg, c_strip_fg, c_streak_fg,
+    )
+    glyph_defs_joined = "".join(glyph_defs.values())
 
-    # 1. Persistent Top Header: Wordmark & 2 Domain Ribbons (y = 23.5..54.2 — top & bottom aligned!)
-    rib1, rib2 = derive_ribbons(cfg, stats, ge)
-    if cfg.wordmark_svg_content:
-        wm_raw = cfg.wordmark_svg_content
-        for tok, val in {
-            "{{PRIMARY}}": c_ink1,
-            "{{SECONDARY}}": c_ink2,
-            "{{ACCENT}}": theme.accent,
-            "{{ACCENT_ALT}}": theme.accent_alt,
-            "{{CARD_BG}}": c_bg,
-            "{{MUTED}}": c_muted,
-        }.items():
-            wm_raw = wm_raw.replace(tok, val)
-        # DsssΛc peak (-94) * 0.325 = -30.55 -> 54.0 - 30.55 = 23.45 (flush with Ribbon 1 top y=23.5 & 5.45px clear of y=18 roof!)
-        wm_block = f'<g transform="translate(18.0 54.0) scale(0.325)">{wm_raw}</g>'
-        rib_x0 = 156.0
-    else:
-        sz_wm = 34.0 if len(owner) <= 10 else (27.0 if len(owner) <= 16 else 22.0)
-        g_wm, w_wm = ge.text_g(owner, 18.0, 53.0, sz_wm, c_ink1, "archivo", tracking_em=-0.02, max_w=136.0)
-        bar_h = max(24.0, sz_wm * 0.74)
-        wm_block = g_wm + f'<rect x="{18.0 + w_wm + 4.0:.1f}" y="{53.5 - bar_h:.1f}" width="4.8" height="{bar_h:.1f}" fill="{theme.accent}"/>'
-        rib_x0 = max(154.0, min(176.0, 18.0 + w_wm + 18.0))
-
-    rib_x1 = 442.0
-    rib_w = rib_x1 - rib_x0
-    g_r1, _ = ge.text_g(rib1, rib_x0 + 8.0, 34.8, 11.2, c_strip_fg, "bebas", tracking_em=0.06, max_w=rib_w - 14.0)
-    g_r2, _ = ge.text_g(rib2, rib_x0 + 9.5, 51.0, 10.8, c_ink1, "bebas", tracking_em=0.06, max_w=rib_w - 18.0)
-    top_row = f"""
-      {wm_block}
-      <polygon points="{rib_x0:.1f},23.5 {rib_x1:.1f},23.5 {rib_x1 - 4.5:.1f},38.0 {rib_x0 - 4.5:.1f},38.0" fill="{c_strip_bg}"/>
-      <polygon points="{rib_x0 - 3.5:.1f},40.0 {rib_x1 - 6.5:.1f},40.0 {rib_x1 - 11.0:.1f},54.2 {rib_x0 - 8.0:.1f},54.2" fill="{c_alt}"/>
-      <polygon points="{rib_x0 - 3.5:.1f},40.0 {rib_x0 + 1.0:.1f},40.0 {rib_x0 - 3.5:.1f},54.2 {rib_x0 - 8.0:.1f},54.2" fill="{theme.accent}"/>
-      {g_r1}
-      {g_r2}"""
-
-    # 2. Persistent Bottom Footer: Full Standard Width x = 18..422 (y = 153..170)
-    footer_bar = "\n      ".join([
-        f'<rect x="18.0" y="153.0" width="404.0" height="1.2" fill="{c_ink1}"/>',
-        ge.text_g(f"GITHUB.COM/{owner.upper()}", 18.0, 167.5, 9.0, c_ink2, "mono", tracking_em=0.03, max_w=220.0)[0],
-        ge.text_g(sync_date.strftime("DAILY SYNC · UTC %Y.%m.%d"), 422.0, 167.5, 8.6, c_muted, "mono", tracking_em=0.025, align="right")[0],
-    ])
-
-    # 3A. Drawer 1 (Act I): Full-Width 53x7 Contribution Heat-Wall & Cadence Strip (x = 18..422, y = 60..141)
-    grid, matrix_label, c1_s, c2_s, c3_s = build_1y_cadence(stats, sync_date)
-    mx0, my0 = 18.0, 73.6
-    cw, ch, gx, gy = 6.1, 4.7, 1.55, 1.2
-    total_mw = len(grid) * cw + (len(grid) - 1) * gx
-    matrix_h = 7 * ch + 6 * gy
-
-    d1_parts = [
-        ge.text_g(matrix_label, mx0, 67.2, 9.4, c_ink1, "mono", tracking_em=0.035)[0],
-        ge.text_g("1Y CADENCE", mx0 + total_mw, 67.2, 8.8, c_muted, "mono", tracking_em=0.03, align="right")[0],
-        f'<rect x="{mx0 - 3.0:.1f}" y="{my0 - 3.0:.1f}" width="{total_mw + 6.0:.1f}" height="{matrix_h + 6.0:.1f}" '
-        f'fill="{c_bg}" stroke="{c_ink1}" stroke-width="1.2"/>',
-    ]
-    lvl_fills = {0: c_muted, 1: c_lv1, 2: theme.accent_alt, 3: c_ink1, 4: theme.accent}
-    lvl_cmds: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: [], 4: []}
-    for c_idx, col in enumerate(grid):
-        cx = mx0 + c_idx * (cw + gx)
-        for r_idx, lv in enumerate(col):
-            cy = my0 + r_idx * (ch + gy)
-            if lv < 0:
-                continue
-            if lv == 0:
-                lvl_cmds[0].append(f"M{cx + 2.0:.1f} {cy + 1.4:.1f}h2v2h-2z")
-            else:
-                lvl_cmds[lv].append(f"M{cx:.1f} {cy:.1f}h{cw:.1f}v{ch:.1f}h-{cw:.1f}z")
-    for lv, cmds in lvl_cmds.items():
-        if cmds:
-            d1_parts.append(f'<path fill="{lvl_fills[lv]}" d="{"".join(cmds)}"/>')
-
-    bar_y = 121.0
-    amy_w = 92.0
-    amy_x = mx0 + total_mw + 3.0 - amy_w
-    d1_parts.extend([
-        f'<rect x="{mx0 - 3.0:.1f}" y="{bar_y:.1f}" width="{total_mw + 6.0:.1f}" height="18.2" fill="{c_strip_bg}"/>',
-        ge.text_g(c1_s, mx0 + 3.5, bar_y + 12.6, 9.0, c_strip_fg, "mono", tracking_em=0.02, max_w=124.0)[0],
-        ge.text_g(c2_s, mx0 + 138.0, bar_y + 12.6, 9.0, c_streak_fg, "mono", tracking_em=0.02, max_w=132.0)[0],
-        f'<rect x="{amy_x:.1f}" y="{bar_y:.1f}" width="{amy_w:.1f}" height="18.2" fill="{theme.accent}"/>',
-        ge.centered_box_text(c3_s, amy_x + amy_w / 2.0, bar_y + 9.1, 9.2, "#F7F8FC", "mono", tracking_em=0.02),
-    ])
-    drawer1_fg = "\n      ".join(d1_parts)
-
-    # 3B. Drawer 2 (Act II): Full-Width Top 2 Featured Source Repositories (x = 18..422, y = 60..147)
-    raw_repos = [
-        r for r in (stats.get("top_repos") or [])
-        if str(r.get("name") or "").lower() != owner.lower()
-    ][:2]
-    while len(raw_repos) < 2:
-        raw_repos.append({"name": "—", "stars": 0, "forks": 0, "pushed_at": "", "language": "—", "description": ""})
-    max_stars = max(1, max(int(r.get("stars") or 0) for r in raw_repos))
-
-    d2_parts = [
-        ge.text_g("FEATURED REPOSITORIES", 18.0, 66.8, 9.2, c_ink2, "mono", tracking_em=0.045)[0],
-        ge.text_g("IMPACT", 422.0, 66.8, 9.2, theme.accent, "mono", tracking_em=0.045, align="right")[0],
-        f'<rect x="18" y="70.5" width="354" height="1.4" fill="{c_ink1}"/>',
-        f'<rect x="372" y="70.5" width="50" height="1.4" fill="{theme.accent}"/>',
-    ]
-    for idx, r in enumerate(raw_repos):
-        y0 = 76.2 + idx * 36.0
-        is_top = idx == 0
-        tx, rx = 26.8, 422.0
-        d2_parts.append(f'<rect x="18.0" y="{y0:.1f}" width="3.6" height="31.0" fill="{theme.accent if is_top else c_ink1}"/>')
-
-        st_val = int(r.get("stars") or 0)
-        fk_val = int(r.get("forks") or 0)
-        g_st, w_st = ge.text_g(
-            fmt_compact(st_val), rx, y0 + 11.8, 15.2 if is_top else 14.2, theme.accent if is_top else c_ink1, "bebas", align="right"
-        )
-        d2_parts.append(g_st)
-        st_cx = rx - w_st - 6.6
-        d2_parts.append(star_poly(st_cx, y0 + 7.0, 4.1, 1.6, theme.accent if is_top else c_muted))
-        m_left = st_cx - 5.4
-
-        if fk_val > 0:
-            fk_r = m_left - 7.2
-            g_fk, w_fk = ge.text_g(fmt_compact(fk_val), fk_r, y0 + 11.6, 13.4, c_ink2, "bebas", align="right")
-            d2_parts.append(g_fk)
-            fk_cx = fk_r - w_fk - 5.6
-            d2_parts.append(f'<g transform="translate({fk_cx:.1f} {y0 + 7.0:.1f}) scale(0.76) translate({-fk_cx:.1f} {-(y0 + 7.0):.1f})">{fork_icon(fk_cx, y0 + 7.0, c_muted)}</g>')
-            m_left = fk_cx - 5.4
-
-        lang = str(r.get("language") or "CODE").upper()
-        pushed = (str(r.get("pushed_at") or ""))[:7].replace("-", ".") or "—"
-        meta_tag = f"{lang} · {pushed}"
-        g_mt, w_mt = ge.text_g(meta_tag, m_left - 8.5, y0 + 10.8, 8.0, c_muted, "mono", tracking_em=0.015, align="right", max_w=110.0)
-        d2_parts.append(g_mt)
-        title_max_w = max(92.0, (m_left - 8.5 - w_mt - 9.5) - tx)
-
-        raw_name = str(r.get("name") or "—").upper()
-        d2_parts.append(
-            ge.text_g(
-                raw_name, tx, y0 + 12.2, 15.8 if is_top else 14.8, c_ink1, "bebas",
-                tracking_em=0.025, max_w=title_max_w, min_condense=0.72,
-            )[0]
-        )
-
-        desc = " ".join(str(r.get("description") or "").split())
-        if not desc or not ge.can_render_all(desc):
-            desc = "—" if str(r.get("name") or "—") == "—" else "Public source repository"
-        has_cjk = any(ord(ch) >= 0x2E80 for ch in desc)
-        d2_parts.append(
-            ge.text_g(
-                desc, tx, y0 + 23.0, 9.0 if has_cjk else 8.3, c_ink2, "mono",
-                tracking_em=0.015 if has_cjk else 0.01, max_w=rx - tx, min_condense=0.84,
-            )[0]
-        )
-
-        bar_w = rx - tx
-        ratio = (math.log1p(st_val) / math.log1p(max_stars)) if st_val > 0 else 0.08
-        fill_w = max(8.0, round(bar_w * ratio, 1))
-        d2_parts.append(f'<rect x="{tx:.1f}" y="{y0 + 27.8:.1f}" width="{bar_w:.1f}" height="3.0" fill="{c_alt}"/>')
-        d2_parts.append(
-            f'<rect x="{tx:.1f}" y="{y0 + 27.8:.1f}" width="{fill_w:.1f}" height="3.0" fill="{theme.accent if is_top else c_ink1}"/>'
-        )
-    drawer2_fg = "\n      ".join(d2_parts)
-
-    # 3C. Drawer 3 (Act III): Full-Width Language Spectrum (x=18..218) + 2x2 Global Metrics (x=238..422)
-    raw_langs = list(stats.get("languages") or [])[:4]
-    total_w_bytes = sum(int(v) for _, v in raw_langs) or 1
-    norm_langs = [(str(k).upper(), (int(v) * 100.0) / total_w_bytes) for k, v in raw_langs]
-    while len(norm_langs) < 4:
-        norm_langs.append(("—", 0.0))
-    max_pct = max(1.0, max(p for _, p in norm_langs))
-
-    lx0, bay_w = 18.0, 200.0
-    seg_cols = [theme.accent, c_ink1, theme.accent_alt, c_muted]
-    d3_parts = [
-        ge.text_g("LANGUAGE SPECTRUM", lx0, 66.8, 9.0, c_ink1, "mono", tracking_em=0.035, max_w=bay_w)[0],
-    ]
-    cur_x = lx0
-    for i, (_, pct) in enumerate(norm_langs):
-        sw = round(bay_w * (pct / 100.0), 1) if i < len(norm_langs) - 1 else round(lx0 + bay_w - cur_x, 1)
-        if sw > 1.2:
-            gap = 1.4 if i < len(norm_langs) - 1 else 0.0
-            d3_parts.append(f'<rect x="{cur_x:.1f}" y="70.8" width="{max(1.0, sw - gap):.1f}" height="5.6" fill="{seg_cols[i]}"/>')
-        cur_x += sw
-
-    for idx, (lname, pct) in enumerate(norm_langs):
-        ry = 90.2 + idx * 17.2
-        pct_s = f"{pct:.1f}%" if pct < 10.0 else f"{round(pct):.0f}%"
-        g_p, _ = ge.text_g(pct_s, lx0 + bay_w, ry, 12.2, theme.accent if idx == 0 else c_ink1, "bebas", align="right")
-        swatch = f'<rect x="{lx0:.1f}" y="{ry - 8.4:.1f}" width="5.6" height="5.6" fill="{seg_cols[idx]}"/>'
-        g_n, _ = ge.text_g(lname, lx0 + 9.2, ry, 12.0, c_ink1, "bebas", tracking_em=0.03, max_w=80.0)
-        b_track_x, b_track_w = lx0 + 94.0, 68.0
-        b_fill = round(b_track_w * (pct / max_pct), 1) if pct > 0 else 0.0
-        d3_parts.append(swatch + g_n + g_p)
-        d3_parts.append(f'<rect x="{b_track_x:.1f}" y="{ry - 6.5:.1f}" width="{b_track_w:.1f}" height="4.0" fill="{c_alt}"/>')
-        if b_fill > 0:
-            d3_parts.append(
-                f'<rect x="{b_track_x:.1f}" y="{ry - 6.5:.1f}" width="{b_fill:.1f}" height="4.0" fill="{theme.accent if idx == 0 else c_ink1}"/>'
-            )
-
-    d3_parts.append(f'<rect x="228.0" y="60.0" width="1.2" height="84.5" fill="{c_alt}"/>')
-
-    gx0, gx1 = 238.0, 422.0
-    d3_parts.extend([
-        ge.text_g("GLOBAL METRICS", gx0, 66.8, 9.0, c_ink1, "mono", tracking_em=0.035)[0],
-        build_slash_ticks(404.5, 59.8, 3, 4.6, 6.8, 2.2, theme.accent, 1.7),
-        f'<rect x="{gx0:.1f}" y="70.8" width="136.0" height="5.6" fill="{c_ink1}"/>',
-        f'<rect x="{gx0 + 138.0:.1f}" y="70.8" width="{gx1 - (gx0 + 138.0):.1f}" height="5.6" fill="{theme.accent}"/>',
-    ])
-    sig_metrics = [
-        ("TOTAL STARS", fmt_num(int(stats.get("stars") or 0)), theme.accent),
-        ("SOURCE REPOS", fmt_num(int(stats.get("own_repos") or stats.get("repos") or 0)), c_ink1),
-        ("TOTAL FORKS", fmt_num(int(stats.get("total_forks") or 0)), c_ink1),
-        ("FOLLOWERS", fmt_num(int(stats.get("followers") or 0)), c_ink1),
-    ]
-    col_w = 87.5
-    for idx, (mlbl, mval, mcol) in enumerate(sig_metrics):
-        cx_m = gx0 if (idx % 2 == 0) else (gx0 + col_w + 9.0)
-        cy_m = 82.0 if (idx < 2) else 115.0
-        d3_parts.append(f'<rect x="{cx_m:.1f}" y="{cy_m:.1f}" width="{col_w:.1f}" height="1.5" fill="{theme.accent if idx == 0 else c_ink1}"/>')
-        d3_parts.append(ge.text_g(mlbl, cx_m, cy_m + 9.8, 7.6, c_ink2, "mono", tracking_em=0.025, max_w=col_w)[0])
-        d3_parts.append(ge.text_g(mval, cx_m + col_w, cy_m + 28.4, 22.0, mcol, "bebas", tracking_em=0.01, align="right", max_w=col_w)[0])
-    drawer3_fg = "\n      ".join(d3_parts)
-
-    # 4. Right Constructivist Stage Backdrops (clipped flush inside card stage polygon 476,18 .. 672.5,178.5)
-    bg_s1 = f"""
-        <polygon points="476,18 672.5,18 672.5,178.5 444,178.5" fill="{theme.stage_dark}"/>
-        <polygon points="444,178.5 476,18 584,104" fill="{theme.stage_mid}"/>
-        <polygon points="584,104 672.5,18 672.5,126" fill="{theme.stage_mid}"/>
-        <g class="sig-halo1">
-          {star4_poly(576, 98, 80, 23, theme.accent)}
-          <g transform="translate(576 98) rotate(45) translate(-576 -98)">{star4_poly(576, 98, 60, 17, theme.accent_alt)}</g>
-          {star4_poly(650, 38, 11, 3.2, theme.stage_light)}
-        </g>"""
-    bg_s2 = f"""
-        <polygon points="476,18 672.5,18 672.5,178.5 444,178.5" fill="{theme.stage_dark}"/>
-        <polygon points="476,18 604,18 662,178.5 444,178.5" fill="{theme.stage_mid}"/>
-        <g class="sig-beam2">
-          <polygon points="492,178.5 618,18 639,18 513,178.5" fill="{theme.accent}"/>
-          <polygon points="518,178.5 644,18 653,18 527,178.5" fill="{theme.accent_alt}"/>
-          {star4_poly(498, 44, 11, 3.2, theme.stage_light)}
-        </g>"""
-    bg_s3 = f"""
-        <polygon points="476,18 672.5,18 672.5,178.5 444,178.5" fill="{theme.stage_dark}"/>
-        <g class="sig-mandorla3">
-          <polygon points="462,18 483,18 662,178.5 641,178.5" fill="{theme.accent}" opacity="0.88"/>
-          <polygon points="641,18 662,18 483,178.5 462,178.5" fill="{theme.accent_alt}" opacity="0.82"/>
-          {star4_poly(568, 94, 68, 19, theme.stage_mid)}
-          {star4_poly(494, 42, 10.5, 3.0, theme.stage_light)}
-          {star4_poly(652, 146, 9.5, 2.8, theme.stage_light)}
-        </g>"""
-
-    # Load pre-baked Follow-Cam signature assets (`sig_cels/meta.json`) when available
-    sig_meta_p = sig_dir / "meta.json"
-    has_sig_cels = sig_meta_p.is_file() and (sig_dir / "s1.webp").is_file()
-    sig_meta: dict[str, list[float]] = json.loads(sig_meta_p.read_text(encoding="utf-8")) if has_sig_cels else {}
-    sv1_files = sorted(sig_dir.glob("sv1_*.webp")) if has_sig_cels else []
-    n_sig_trans = len(sv1_files)
-
+    card_decor = (
+        f'<polygon points="14.0,18.0 190.0,18.0 120.0,72.0 14.0,58.0" fill="{c_alt}" opacity="0.65"/>'
+        f'<polygon points="14.0,142.0 430.0,120.0 418.0,178.5 14.0,178.5" fill="{c_alt}" opacity="0.55"/>'
+    )
+    # Act I right stage: its slanted edge sits +14 px right of the data bay so every Act I block keeps
+    # >= 10 px clear of the purple divider while the character silhouette still owns x >= 431.
+    bg_s1 = (
+        f'<polygon points="438,18 666,18 666,178.5 416,178.5" fill="{theme.stage_dark}"/>'
+        f'<polygon points="416,178.5 438,18 548,106" fill="{theme.stage_mid}"/>'
+        f'<polygon points="548,106 666,18 666,126" fill="{theme.stage_mid}"/>'
+        f'{star4_poly(566, 96, 74, 21, theme.accent)}'
+        f'<g transform="translate(566 96) rotate(45) translate(-566 -96)">{star4_poly(566, 96, 55, 16, theme.accent_alt)}</g>'
+        f'{star4_poly(638, 40, 10, 3, theme.stage_light)}'
+        f'<polygon points="434,18 440,18 418,178.5 412,178.5" fill="{theme.accent}"/>'
+    )
+    bg_s2 = (
+        f'<polygon points="14,18 298,18 286,178.5 14,178.5" fill="{theme.stage_dark}"/>'
+        f'<polygon points="14,18 174,18 226,178.5 14,178.5" fill="{theme.stage_mid}"/>'
+        f'<polygon points="52,178.5 160,18 178,18 70,178.5" fill="{theme.accent}"/>'
+        f'<polygon points="82,178.5 190,18 199,18 91,178.5" fill="{theme.accent_alt}"/>'
+        f'{star4_poly(142, 42, 10, 3, theme.stage_light)}'
+        f'<polygon points="296,18 302,18 290,178.5 284,178.5" fill="{theme.accent_alt}"/>'
+    )
+    bg_s3 = (
+        f'<polygon points="190,18 490,18 486,178.5 194,178.5" fill="{theme.stage_dark}"/>'
+        f'<polygon points="196,178.5 250,18 330,18 276,178.5" fill="{theme.accent}" opacity="0.85"/>'
+        f'<polygon points="484,178.5 430,18 350,18 404,178.5" fill="{theme.accent_alt}" opacity="0.80"/>'
+        f'<polygon points="190,178.5 340,98 490,178.5" fill="{theme.stage_mid}" opacity="0.55"/>'
+        f'{star4_poly(340, 90, 62, 17, theme.stage_mid)}'
+        f'{star4_poly(240, 44, 9, 2.8, theme.stage_light)}'
+        f'{star4_poly(446, 146, 9, 2.8, theme.stage_light)}'
+    )
+    frame_border = (
+        f'<rect x="14.0" y="18.0" width="652.0" height="160.5" rx="3" fill="none" '
+        f'stroke="{c_border}" stroke-width="2.4"/>'
+    )
+    clips_defs = (
+        '<clipPath id="sigCardClip"><rect x="14.0" y="18.0" width="652.0" height="160.5" rx="3"/></clipPath>'
+        '<clipPath id="sigPopClip"><rect x="0" y="0" width="680" height="178.5"/></clipPath>'
+    )
     safe_owner = owner.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    # Optional Single-Act Static Override (`--signature-pose 1|2|3`, or fallback if sig_cels not baked)
-    if pose_override in (1, 2, 3) or n_sig_trans == 0:
-        act_idx = pose_override if pose_override in (1, 2, 3) else ((sync_date.toordinal() % 3) + 1)
-        active_drawer = {1: drawer1_fg, 2: drawer2_fg, 3: drawer3_fg}[act_idx]
+    # Static single-act pose mode: zero @keyframes, only the active act stage + blocks + hold layer.
+    if pose_override in (1, 2, 3):
+        act_idx = pose_override
         active_bg = {1: bg_s1, 2: bg_s2, 3: bg_s3}[act_idx]
-        if has_sig_cels:
-            hk = {1: "s1", 2: "s2_body", 3: "s3"}[act_idx]
-            bx, by, bw, bh = sig_meta[hk]
-            b64_h = base64.b64encode((sig_dir / f"{hk}.webp").read_bytes()).decode("ascii")
-            char_defs = f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_h}"/>'
-            char_use = f'<use href="#sig_{hk}"/>'
-            if act_idx == 2 and "s2_crystal" in sig_meta:
-                cx, cy, cw_c, ch_c = sig_meta["s2_crystal"]
-                b64_cr = base64.b64encode((sig_dir / "s2_crystal.webp").read_bytes()).decode("ascii")
-                char_defs += f'\n    <image id="sig_s2_crystal" x="{cx}" y="{cy}" width="{cw_c}" height="{ch_c}" href="data:image/webp;base64,{b64_cr}"/>'
-                char_use += '<use href="#sig_s2_crystal"/>'
-        else:
-            fname = {1: "p1.webp", 2: "p2_body.webp", 3: "p3.webp"}[act_idx]
-            b64_h = base64.b64encode((hdir / fname).read_bytes()).decode("ascii")
-            char_defs = f'<image id="sigCel" width="1536" height="1024" href="data:image/webp;base64,{b64_h}"/>'
-            tr = {1: "translate(394.0 -11.5) scale(0.280)", 2: "translate(360.0 -18.5) scale(0.246)", 3: "translate(368.0 -11.5) scale(0.280)"}[act_idx]
-            char_use = f'<g transform="{tr}"><use href="#sigCel"/></g>'
-
+        char_defs: list[str] = []
+        char_use_parts: list[str] = []
+        hk = {1: "s1", 2: "s2_body", 3: "s3"}[act_idx]
+        bx, by, bw, bh = sig_meta[hk]
+        b64_h = base64.b64encode((sig_dir / f"{hk}.webp").read_bytes()).decode("ascii")
+        char_defs.append(f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_h}"/>')
+        char_use_parts.append(f'<use href="#sig_{hk}"/>')
+        if act_idx == 2:
+            cx, cy, cw_c, ch_c = sig_meta["s2_crystal"]
+            b64_cr = base64.b64encode((sig_dir / "s2_crystal.webp").read_bytes()).decode("ascii")
+            char_defs.append(f'<image id="sig_s2_crystal" x="{cx}" y="{cy}" width="{cw_c}" height="{ch_c}" href="data:image/webp;base64,{b64_cr}"/>')
+            char_use_parts.append('<use href="#sig_s2_crystal"/>')
+        header_static = []
+        for i, p in enumerate(header_parts):
+            dx = 0.0 if act_idx == 1 else (p.dock2 if act_idx == 2 else p.dock3)
+            tr = f' transform="translate({dx:.2f} 0)"' if abs(dx) > 1e-4 else ""
+            header_static.append(f'<g class="h{i}"{tr}>{p.svg}</g>')
+        data_static = [
+            f'<g class="b{i}">{b.svg}</g>' for i, b in enumerate(blocks) if b.act == act_idx
+        ]
         static_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 180" width="680" height="180" role="img" aria-labelledby="sigTitle sigDesc">
   <title id="sigTitle">{safe_owner} // GitHub Signature</title>
   <desc id="sigDesc">Constructivist GitHub signature card for {safe_owner} (680x180): 1-year contributions, featured repositories, language spectrum, and global metrics.</desc>
@@ -2638,46 +3402,41 @@ def build_signature_svg(
 {theme_css}
   </style>
   <defs>
-    <clipPath id="sigCardClip"><rect x="1.5" y="18.0" width="670.5" height="160.5" rx="3"/></clipPath>
-    <clipPath id="sigStageClip"><polygon points="476,18 672.5,18 672.5,178.5 444,178.5"/></clipPath>
-    <clipPath id="sigPopClip"><rect x="0" y="0" width="680" height="178.0"/></clipPath>
-    {char_defs}
+    {clips_defs}
+    {glyph_defs_joined}
+    {"".join(char_defs)}
   </defs>
   <g clip-path="url(#sigCardClip)">
-    <rect x="1.5" y="18.0" width="670.5" height="160.5" fill="{c_bg}"/>
-    <polygon points="1.5,18 214,18 132,76 1.5,60" fill="{c_alt}" opacity="0.65"/>
-    <polygon points="1.5,138 456,116 444,178.5 1.5,178.5" fill="{c_alt}" opacity="0.55"/>
-    <g clip-path="url(#sigStageClip)">
-      {active_bg}
-    </g>
-    {top_row}
-    {active_drawer}
-    {footer_bar}
-    <rect x="1.5" y="18.0" width="670.5" height="160.5" rx="3" fill="none" stroke="{c_border}" stroke-width="2.4"/>
-    <polygon points="474,18 478.2,18 446.2,178.5 442,178.5" fill="{theme.accent}"/>
+    <rect x="14.0" y="18.0" width="652.0" height="160.5" fill="{c_bg}"/>
+    {card_decor}
+    {active_bg}
+    {"".join(data_static)}
+    {frame_border}
+  </g>
+  <g clip-path="url(#sigPopClip)">
+    {"".join(header_static)}
   </g>
   <g clip-path="url(#sigPopClip)" style="filter: drop-shadow(-2.2px 2.2px 0px rgba(17, 16, 36, 0.22));">
-    {char_use}
+    {"".join(char_use_parts)}
   </g>
 </svg>
 """
         ET.fromstring(static_svg)
         return static_svg
 
-    # Tier-B Full 3-Act Animated 680x180 Signature (13.50s cycle: 3.75s hold + 10 x 75ms 2-koma Follow-Cam transition per act)
+    # Full 3-act 13,500 ms animation (60 Hz tick timeline: 270 ticks/act, 36-tick transition).
     act_ticks = 270
     dt_cel = 4.5
-    total_ticks = 3 * act_ticks  # 810 ticks @ 60Hz = 13,500 ms
+    total_ticks = 3 * act_ticks
     cycle_ms = round(total_ticks * 1000.0 / 60.0)
-    trans_ticks = round(n_sig_trans * dt_cel)  # 45 ticks = 750 ms
-    t1_base = act_ticks - trans_ticks          # 225
-    t2_base = 2 * act_ticks - trans_ticks      # 495
-    t3_base = 3 * act_ticks - trans_ticks      # 765
-    t1_end = t1_base + trans_ticks             # 270
-    t2_end = t2_base + trans_ticks             # 540
-    t3_end = t3_base + trans_ticks             # 810
+    trans_ticks = round(n_sig_trans * dt_cel)
+    t1_base = act_ticks - trans_ticks
+    t2_base = 2 * act_ticks - trans_ticks
+    t3_base = 3 * act_ticks - trans_ticks
+    t1_end = t1_base + trans_ticks
+    t2_end = t2_base + trans_ticks
+    t3_end = t3_base + trans_ticks
 
-    idles_dir = cdir / "idles"
     idles_meta = _load_idles_meta(cdir)
     sig_idle_keys: list[str] = []
     sig_key_map: dict[str, str] = {"p1": "s1", "p2": "s2", "p3": "s3"}
@@ -2693,10 +3452,7 @@ def build_signature_svg(
     for hk in ("s1", "s2_body", "s2_crystal", "s3"):
         bx, by, bw, bh = sig_meta[hk]
         b64_h = base64.b64encode((sig_dir / f"{hk}.webp").read_bytes()).decode("ascii")
-        defs_imgs.append(
-            f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_h}"/>'
-        )
-
+        defs_imgs.append(f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_h}"/>')
     sv_keys: list[str] = []
     for v_idx in (1, 2, 3):
         for c_idx in range(n_sig_trans):
@@ -2704,15 +3460,11 @@ def build_signature_svg(
             sv_keys.append(sk)
             bx, by, bw, bh = sig_meta[sk]
             b64_c = base64.b64encode((sig_dir / f"{sk}.webp").read_bytes()).decode("ascii")
-            defs_imgs.append(
-                f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_c}"/>'
-            )
+            defs_imgs.append(f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_c}"/>')
     for sk in sig_idle_keys:
         bx, by, bw, bh = sig_meta[sk]
         b64_i = base64.b64encode((sig_dir / f"{sk}.webp").read_bytes()).decode("ascii")
-        defs_imgs.append(
-            f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_i}"/>'
-        )
+        defs_imgs.append(f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{b64_i}"/>')
 
     hold_vis_spans: dict[int, list[tuple[float, float]]] = {
         1: [(0.0, float(t1_base)), (float(t3_end), float(total_ticks))],
@@ -2726,31 +3478,20 @@ def build_signature_svg(
         base_key = f"p{k}"
         seq = idle_sequences.get(str(k))
         if seq:
-            act_ranges = _expand_hold_idle_ranges(
-                hold_vis_spans[k], base_key, seq, n_idle_cycles, key_map=sig_key_map
-            )
+            act_ranges = _expand_hold_idle_ranges(hold_vis_spans[k], base_key, seq, n_idle_cycles, key_map=sig_key_map)
         else:
-            act_ranges = _expand_hold_idle_ranges(
-                hold_vis_spans[k], base_key, [[base_key, 1]], 1, key_map=sig_key_map
-            )
+            act_ranges = _expand_hold_idle_ranges(hold_vis_spans[k], base_key, [[base_key, 1]], 1, key_map=sig_key_map)
         for fk_r, rngs in act_ranges.items():
             all_vis_ranges.setdefault(fk_r, []).extend(rngs)
 
-    vis_kf_blocks = [
-        f"    @keyframes svis_{sk} {{ {_vis_step_from_ranges(all_vis_ranges.get(sk, []), total_ticks)} }}"
-        for sk in ("s1", "s2", "s3")
-    ]
-    vis_cls_blocks = [
-        f"    .svis-{sk} {{ animation: svis_{sk} {cycle_ms}ms steps(1, end) 0ms infinite; }}"
-        for sk in ("s1", "s2", "s3")
-    ]
+    vis_kf_blocks: list[str] = []
+    vis_cls_blocks: list[str] = []
+    for sk in ("s1", "s2", "s3"):
+        vis_kf_blocks.append(f"    @keyframes svis_{sk} {{ {_vis_step_from_ranges(all_vis_ranges.get(sk, []), total_ticks)} }}")
+        vis_cls_blocks.append(f"    .svis-{sk} {{ animation: svis_{sk} {cycle_ms}ms steps(1, end) 0ms infinite; }}")
     for sk in sig_idle_keys:
-        vis_kf_blocks.append(
-            f"    @keyframes svis_{sk} {{ {_vis_step_from_ranges(all_vis_ranges.get(sk, []), total_ticks)} }}"
-        )
-        vis_cls_blocks.append(
-            f"    .svis-{sk} {{ animation: svis_{sk} {cycle_ms}ms steps(1, end) 0ms infinite; }}"
-        )
+        vis_kf_blocks.append(f"    @keyframes svis_{sk} {{ {_vis_step_from_ranges(all_vis_ranges.get(sk, []), total_ticks)} }}")
+        vis_cls_blocks.append(f"    .svis-{sk} {{ animation: svis_{sk} {cycle_ms}ms steps(1, end) 0ms infinite; }}")
     for v_idx, t_base in ((1, float(t1_base)), (2, float(t2_base)), (3, float(t3_base))):
         for c_idx in range(n_sig_trans):
             sk = f"sv{v_idx}_{c_idx:02d}"
@@ -2758,69 +3499,78 @@ def build_signature_svg(
             vis_kf_blocks.append(f"    @keyframes svis_{sk} {{ {build_vis_step([(f0, f0 + dt_cel)], total=total_ticks)} }}")
             vis_cls_blocks.append(f"    .svis-{sk} {{ animation: svis_{sk} {cycle_ms}ms steps(1, end) 0ms infinite; }}")
 
-    wipe_span = max(18, round(trans_ticks * 0.68))
-    # Tightly coupled cross-slide locked to character push-off (t_base + 2) and landing (t_base + 28)
-    d1_exit = t1_base + 2
-    d2_in = t1_base + 12
-    d2_exit = t2_base + 2
-    d3_in = t2_base + 12
-    d3_exit = t3_base + 2
-    d1_reopen = t3_base + 12
-    hide_all_svs = ", ".join(f".svis-{sk}" for sk in sv_keys)
     hidden_svis_parts = [".svis-s2", ".svis-s3"]
-    if hide_all_svs:
-        hidden_svis_parts.append(hide_all_svs)
+    if sv_keys:
+        hidden_svis_parts.append(", ".join(f".svis-{sk}" for sk in sv_keys))
     hidden_svis_parts.extend(f".svis-{sk}" for sk in sig_idle_keys)
     hidden_svis_sel = ", ".join(hidden_svis_parts)
+
+    header_kf_css, header_names = _sig_header_keyframes(header_parts)
+    data_kf_css, data_names = _sig_data_keyframes(blocks)
+    bg_wipes = {a: _sig_bg_wipe_kf(a) for a in (1, 2, 3)}
+
+    hidden_poly = "polygon(118% 0%,130% 0%,118% 100%,106% 100%)"
+    full_poly = "polygon(-16% 0%,130% 0%,118% 100%,-28% 100%)"
+    crystal_kf = (
+        "0%,33%{opacity:0;transform:translate(4px,-4px)}"
+        "34.5%{opacity:1;transform:translate(0px,0px)}"
+        "40%{transform:translate(0px,-1.8px)}"
+        "46%{transform:translate(1.2px,0.8px)}"
+        "52%{transform:translate(-1px,-1.4px)}"
+        "58%{transform:translate(0.8px,1px)}"
+        "62%{opacity:1;transform:translate(0px,0px)}"
+        "63.5%,100%{opacity:0;transform:translate(4px,-4px)}"
+    )
+    dust_kf = (
+        "0%{transform:translate(0px,0px) rotate(0deg) scale(.85)}"
+        "28%{transform:translate(-2px,1px) rotate(70deg) scale(1)}"
+        "30%{transform:translate(7px,-3px) rotate(155deg) scale(1.12)}"
+        "33%{transform:translate(3px,1px) rotate(235deg) scale(.86)}"
+        "62%{transform:translate(-2px,-1px) rotate(300deg) scale(1)}"
+        "64%{transform:translate(6px,-2px) rotate(380deg) scale(1.1)}"
+        "67%{transform:translate(2px,1px) rotate(450deg) scale(.85)}"
+        "95%{transform:translate(0px,1px) rotate(560deg) scale(1)}"
+        "97%{transform:translate(-5px,-2px) rotate(635deg) scale(1.1)}"
+        "100%{transform:translate(0px,0px) rotate(720deg) scale(.85)}"
+    )
 
     sig_top_css = f"""
 {theme_css}
 {chr(10).join(vis_kf_blocks)}
 
-    @keyframes sigWipe2   {{ {build_wipe_keyframes(t1_base + 3, t1_base + 3 + wipe_span, total=total_ticks)} }}
-    @keyframes sigWipe3   {{ {build_wipe_keyframes(t2_base + 3, t2_base + 3 + wipe_span, total=total_ticks)} }}
-    @keyframes sigWipe1   {{ {build_wipe_keyframes(t3_base + 3, t3_base + 3 + wipe_span, total=total_ticks)} }}
-
-    @keyframes sigHalo1     {{ {build_bg_parallax_kf(None, -22.0, start_at_rest=True, reopen_f=t3_base + 8, total=total_ticks)} }}
-    @keyframes sigBeam2     {{ {build_bg_parallax_kf(t1_base + 8, 22.0, total=total_ticks)} }}
-    @keyframes sigMandorla3 {{ {build_bg_parallax_kf(t2_base + 8, 24.0, total=total_ticks)} }}
-    @keyframes sigCrystal2  {{ {build_p2_crystal_kf(total=total_ticks, mirrored=True, enter_f=float(t1_end), exit_f=float(t2_base))} }}
-
-    @keyframes sigD1 {{ {build_panel_slide_kf(None, d1_exit, -16.0, start_visible=True, reopen_f=d1_reopen, total=total_ticks)} }}
-    @keyframes sigD2 {{ {build_panel_slide_kf(d2_in, d2_exit, -16.0, total=total_ticks)} }}
-    @keyframes sigD3 {{ {build_panel_slide_kf(d3_in, d3_exit, -16.0, total=total_ticks)} }}
+    @keyframes sigBgWipe1   {{ {bg_wipes[1]} }}
+    @keyframes sigBgWipe2   {{ {bg_wipes[2]} }}
+    @keyframes sigBgWipe3   {{ {bg_wipes[3]} }}
+    @keyframes sigCrystal2  {{ {crystal_kf} }}
+    @keyframes sigDust      {{ {dust_kf} }}
+{chr(10).join(header_kf_css)}
+{chr(10).join(data_kf_css)}
 
     .svis-s1 {{ visibility: visible; }}
     {hidden_svis_sel} {{ visibility: hidden; }}
-    .sig-bg2, .sig-bg3, .sig-bg1top {{ transform-box: fill-box; clip-path: polygon(118% 0%, 130% 0%, 118% 100%, 106% 100%); }}
-    .sig-d1 {{ opacity: 1; transform: translateX(0px); }}
-    .sig-d2, .sig-d3 {{ opacity: 0; transform: translateX(-16.00px); }}
-    .sig-crystal2 {{ opacity: 0; transform: translate(26.00px, -14.00px); }}
-    .sig-beam2 {{ transform: translateX(22.00px); }}
-    .sig-mandorla3 {{ transform: translateX(24.00px); }}
+    .sig-bg {{ transform-box: fill-box; clip-path: {hidden_poly}; }}
+    .sig-bg1 {{ clip-path: {full_poly}; }}
+    .sig-crystal2 {{ opacity: 0; transform: translate(4px,-4px); }}
+    .dust {{ transform-box: fill-box; transform-origin: center; }}
     .sig-char-popout {{ filter: drop-shadow(-2.2px 2.2px 0px rgba(17, 16, 36, 0.22)); }}
 """
 
+    boot_bindings = [
+        *vis_cls_blocks,
+        f"    .sig-bg1 {{ animation: sigBgWipe1 {cycle_ms}ms linear 0ms infinite; }}",
+        f"    .sig-bg2 {{ animation: sigBgWipe2 {cycle_ms}ms linear 0ms infinite; }}",
+        f"    .sig-bg3 {{ animation: sigBgWipe3 {cycle_ms}ms linear 0ms infinite; }}",
+        f"    .sig-crystal2 {{ animation: sigCrystal2 {cycle_ms}ms linear 0ms infinite; }}",
+        f"    .dust {{ animation: sigDust {cycle_ms}ms linear 0ms infinite; }}",
+    ]
+    boot_bindings.extend(f"    .{nm} {{ animation: {nm} {cycle_ms}ms linear 0ms infinite; }}" for nm in header_names)
+    boot_bindings.extend(f"    .{nm} {{ animation: {nm} {cycle_ms}ms linear 0ms infinite; }}" for nm in data_names)
     sig_boot_css = f"""
-{chr(10).join(vis_cls_blocks)}
-
-    .sig-crystal2  {{ animation: sigCrystal2  {cycle_ms}ms linear 0ms infinite; }}
-    .sig-halo1     {{ animation: sigHalo1     {cycle_ms}ms linear 0ms infinite; }}
-    .sig-beam2     {{ animation: sigBeam2     {cycle_ms}ms linear 0ms infinite; }}
-    .sig-mandorla3 {{ animation: sigMandorla3 {cycle_ms}ms linear 0ms infinite; }}
-
-    .sig-bg2    {{ animation: sigWipe2 {cycle_ms}ms linear 0ms infinite; }}
-    .sig-bg3    {{ animation: sigWipe3 {cycle_ms}ms linear 0ms infinite; }}
-    .sig-bg1top {{ animation: sigWipe1 {cycle_ms}ms linear 0ms infinite; }}
-
-    .sig-d1 {{ animation: sigD1 {cycle_ms}ms linear 0ms infinite; }}
-    .sig-d2 {{ animation: sigD2 {cycle_ms}ms linear 0ms infinite; }}
-    .sig-d3 {{ animation: sigD3 {cycle_ms}ms linear 0ms infinite; }}
+{chr(10).join(boot_bindings)}
 
     @media (prefers-reduced-motion: reduce) {{
-      .svis-s1, .sig-d1, .sig-halo1 {{ animation: none !important; opacity: 1 !important; transform: none !important; }}
-      {hidden_svis_sel}, .sig-crystal2,
-      .sig-bg2, .sig-bg3, .sig-bg1top, .sig-d2, .sig-d3 {{ display: none !important; }}
+      svg, svg * {{ animation: none !important; }}
+      {hidden_svis_sel}, .sig-crystal2, .sig-bg2, .sig-bg3 {{ display: none !important; }}
     }}
 """
 
@@ -2829,41 +3579,39 @@ def build_signature_svg(
     )
     sv_stage = "\n      ".join(f'<g class="svis-{sk}"><use href="#sig_{sk}"/></g>' for sk in sv_keys)
     defs_joined = "\n    ".join(defs_imgs)
+    # Persistent Layer 1 rides the pop-out clip above the frame line (and under the character), so
+    # its skyline crossings are true 2.5D fly-overs instead of glyphs cut by the inner card frame.
+    header_dynamic = "\n      ".join(
+        f'<g class="h{i}" transform-origin="{p.x:.1f} {p.y:.1f}">{p.svg}</g>' for i, p in enumerate(header_parts)
+    )
+    data_dynamic = "\n      ".join(
+        f'<g class="b{i}" transform-origin="{b.pivot[0]:.1f} {b.pivot[1]:.1f}"'
+        + (' opacity="0"' if b.act != 1 else "")
+        + f'>{b.svg}</g>'
+        for i, b in enumerate(blocks)
+    )
 
     sig_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 180" width="680" height="180" role="img" aria-labelledby="sigTitle sigDesc">
   <title id="sigTitle">{safe_owner} // GitHub Signature</title>
-  <desc id="sigDesc">Animated 3-act 2.5D Pop-Out Constructivist GitHub signature for {safe_owner} (680x180): 1-year contributions, featured repositories, language spectrum, and global metrics.</desc>
+  <desc id="sigDesc">Animated 3-act 2.5D full-card Constructivist GitHub signature for {safe_owner} (680x180): 1-year contributions, featured repositories, language spectrum, and global metrics.</desc>
   <style>{sig_top_css}
   </style>
   <defs>
-    <clipPath id="sigCardClip"><rect x="1.5" y="18.0" width="670.5" height="160.5" rx="3"/></clipPath>
-    <clipPath id="sigStageClip"><polygon points="476,18 672.5,18 672.5,178.5 444,178.5"/></clipPath>
-    <clipPath id="sigPopClip"><rect x="0" y="0" width="680" height="178.0"/></clipPath>
-    <g id="sigBg1Def">{bg_s1}
-    </g>
+    {clips_defs}
+    {glyph_defs_joined}
     {defs_joined}
   </defs>
   <g clip-path="url(#sigCardClip)">
-    <rect x="1.5" y="18.0" width="670.5" height="160.5" fill="{c_bg}"/>
-    <polygon points="1.5,18 214,18 132,76 1.5,60" fill="{c_alt}" opacity="0.65"/>
-    <polygon points="1.5,138 456,116 444,178.5 1.5,178.5" fill="{c_alt}" opacity="0.55"/>
-
-    <g clip-path="url(#sigStageClip)">
-      <g class="sig-bg1"><use href="#sigBg1Def"/></g>
-      <g class="sig-bg2">{bg_s2}
-      </g>
-      <g class="sig-bg3">{bg_s3}
-      </g>
-      <g class="sig-bg1top"><use href="#sigBg1Def"/></g>
-    </g>
-
-    {top_row}
-    <g class="sig-d1">{drawer1_fg}</g>
-    <g class="sig-d2">{drawer2_fg}</g>
-    <g class="sig-d3">{drawer3_fg}</g>
-    {footer_bar}
-    <rect x="1.5" y="18.0" width="670.5" height="160.5" rx="3" fill="none" stroke="{c_border}" stroke-width="2.4"/>
-    <polygon points="474,18 478.2,18 446.2,178.5 442,178.5" fill="{theme.accent}"/>
+    <rect x="14.0" y="18.0" width="652.0" height="160.5" fill="{c_bg}"/>
+    {card_decor}
+    <g class="sig-bg sig-bg1">{bg_s1}</g>
+    <g class="sig-bg sig-bg2">{bg_s2}</g>
+    <g class="sig-bg sig-bg3">{bg_s3}</g>
+    {data_dynamic}
+    {frame_border}
+  </g>
+  <g class="sig-header-popout" clip-path="url(#sigPopClip)">
+    {header_dynamic}
   </g>
   <g class="sig-char-popout" clip-path="url(#sigPopClip)">
     <g class="svis-s1"><use href="#sig_s1"/></g>
@@ -2974,17 +3722,31 @@ def _encode_id_stage_svg_strip(
 
 @dataclasses.dataclass(frozen=True)
 class _IdentityPart:
-    """One piece of ink, its pivot in Act I, and its horizontal offset in Act III."""
+    """One piece of ink: its rest bounding box and the Act III horizontal offset (Act II is one bay right)."""
 
     kind: str
-    x: float
-    y: float
+    box: tuple[float, float, float, float]
     split: float
     svg: str
 
     @property
+    def x(self) -> float:
+        return (self.box[0] + self.box[2]) * 0.5
+
+    @property
+    def y(self) -> float:
+        return (self.box[1] + self.box[3]) * 0.5
+
+    @property
     def docks(self) -> tuple[float, float, float, float]:
         return 0, 288, self.split, 0
+
+
+# 626x174 stage: inner card x=18..556 / y=36..168 with a 14 px safe margin for resting ink, the Act III
+# left ribbons must stop short of the centred character (ink x >= 141), and flight stays inside the canvas.
+_ID_SAFE = (32.0, 50.0, 542.0, 154.0)
+_ID_LEFT_LIMIT = 135.0
+_ID_FLIGHT_BOUNDS = (4.0, 4.0, 622.0, 170.0)
 
 
 _SVG_NUMBER = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[Ee][-+]?\d+)?"
@@ -3113,6 +3875,34 @@ def _wordmark_glyphs(fragment: str) -> list[tuple[float, float, float, float, st
     return glyphs
 
 
+def _chunk_text(text: str, n_chunks: int) -> list[str]:
+    """Split `text` into `n_chunks` contiguous chunks (used to cap long-handle particle blocks)."""
+    n = len(text)
+    if n == 0:
+        return []
+    k = max(1, min(n_chunks, n))
+    if k >= n:
+        return list(text)
+    cuts = [round(i * n / k) for i in range(k + 1)]
+    return [text[cuts[i]:cuts[i + 1]] for i in range(k) if cuts[i + 1] > cuts[i]]
+
+
+def _compact_ribbon_words(tokens: list[str]) -> list[str]:
+    """Keep 1..2 word/phrase bricks per ribbon side so both rows total 10..14 particle bricks."""
+    if len(tokens) <= 2:
+        return tokens or ["·"]
+    total = sum(len(t) for t in tokens)
+    target = total / 2.0
+    acc = 0
+    cut = 1
+    for i, tk in enumerate(tokens[:-1]):
+        acc += len(tk)
+        if acc >= target:
+            cut = i + 1
+            break
+    return [" ".join(tokens[:cut]), " ".join(tokens[cut:])]
+
+
 def _identity_parts(
     owner: str, cfg: ProfileConfig, theme: ThemeSpec, ge: GlyphEngine, glyph_defs: dict[str, str], ribbons: tuple[str, str],
 ) -> list[_IdentityPart]:
@@ -3142,16 +3932,15 @@ def _identity_parts(
                 step = 1 if len(glyphs) <= 8 else math.ceil((stop - start) / 4)
                 for j in range(start, stop, max(1, step)):
                     group = glyphs[j:min(j + step, stop)]
-                    cx = (group[0][0] + group[-1][1]) / 2
-                    cy = (min(g[2] for g in group) + max(g[3] for g in group)) / 2
-                    svg = "".join(g[4] for g in group)
+                    bx0, bx1 = tx + group[0][0] * scale, tx + group[-1][1] * scale
+                    by0, by1 = ty + min(g[2] for g in group) * scale, ty + max(g[3] for g in group) * scale
                     parts.append(_IdentityPart(
-                        "g", tx + cx * scale, ty + cy * scale, split,
-                        f'<g transform="translate({tx:g} {ty:g}) scale({scale:g})">{svg}</g>',
+                        "g", (bx0, by0, bx1, by1), split,
+                        f'<g transform="translate({tx:g} {ty:g}) scale({scale:g})">{"".join(g[4] for g in group)}</g>',
                     ))
 
     if not parts:
-        # Use the compact display face for long handles, sharing its outlines with the ribbons.
+        # Single-character wordmark particle blocks: <=12 chars = 1 char/block; 13..39 chars = max 12 merged blocks.
         face = "archivo" if len(owner) <= 12 else "bebas"
         label = owner if face == "archivo" else owner.upper()
         mid = (len(label) + 1) // 2
@@ -3159,176 +3948,398 @@ def _identity_parts(
         cut = hyphen if hyphen and abs(hyphen - mid) <= 1 else mid
         halves = label[:cut], label[cut:]
         tracking = .02
-        bounds = [ge.measure_and_build(word, face, tracking)[1] for word in halves]
-        size = min(42, 9600 / max(bounds[0][2] - bounds[0][0], 1), 7900 / max(bounds[1][2] - bounds[1][0], 1))
-        height = min(42, size * 1.48)
+        bounds = [ge.measure_and_build(word, face, tracking)[1] if word else (0.0, -75.0, 1.0, 0.0) for word in halves]
+        size = min(42.0, 9600 / max(bounds[0][2] - bounds[0][0], 1), 7900 / max(bounds[1][2] - bounds[1][0], 1))
+        height = min(42.0, size * 1.48)
+        if len(label) <= 12:
+            chunk_lists = [list(halves[0]), list(halves[1])]
+        else:
+            n_tot = 12
+            l0, l1 = len(halves[0]), len(halves[1])
+            n0 = max(1 if l0 else 0, min(l0, round(n_tot * l0 / max(1, l0 + l1))))
+            n1 = max(1 if l1 else 0, min(l1, n_tot - n0))
+            if n0 + n1 > 12 and n0 > 1:
+                n0 = 12 - n1
+            chunk_lists = [_chunk_text(halves[0], n0), _chunk_text(halves[1], n1)]
         x = float(left)
-        for side, word in enumerate(halves):
+        for side, chunks in enumerate(chunk_lists):
             lo, top, hi, bottom = bounds[side]
-            count = min(len(word), 3)
-            advance = 0.0
+            if not chunks:
+                continue
             split = round(451 - x, 1) if side else -8
-            for i in range(count):
-                chunk = word[round(i * len(word) / count):round((i + 1) * len(word) / count)]
+            advance = 0.0
+            for ci, chunk in enumerate(chunks):
                 _, (bx, _, _, _), adv = ge.measure_and_build(chunk, face, tracking)
-                px = x + (advance + bx - lo) * size / 100
+                px = x + (advance + bx - lo) * size / 100.0
                 svg, w = ge.text_use_g(chunk, px, baseline, size, ink, glyph_defs, face, tracking, height_px=height)
                 advance += adv
-                if side and i == count - 1:
+                x1 = px + w
+                if side and ci == len(chunks) - 1:
+                    # Accent cursor bar closes the wordmark; it belongs to the last glyph block.
                     bar = round(height * .74)
-                    svg += f'<rect x="{px + w + 5:.1f}" y="{baseline - bar}" width="5" height="{bar}" fill="{theme.accent}"/>'
-                parts.append(_IdentityPart("g", px + w / 2, baseline + (top + bottom) * height / 200, split, svg))
+                    svg += f'<rect x="{x1 + 5:.1f}" y="{baseline - bar}" width="5" height="{bar}" fill="{theme.accent}"/>'
+                    x1 += 10.0
+                parts.append(_IdentityPart("g", (px, baseline + top * height / 100, x1, baseline + bottom * height / 100), split, svg))
             x += (hi - lo) * size / 100 + 2
 
-    for row, text in enumerate(ribbons):
-        if "//" in text:
-            phrases = text.split("//", 1)
-        else:
-            words = text.split()
-            mid = (len(words) + 1) // 2
-            phrases = [" ".join(words[:mid]), " ".join(words[mid:])]
+    # Ribbons: compact constructivist parallelogram word bricks laid out by measured ink width
+    # (`cur_x += chip_w + seam`), so every brick is a self-contained tile with uniform seams and no
+    # orphan trailing band. The left group docks under the left wordmark half in Act III and must stop
+    # short of the centred character; the right group docks on the right wing inside the card margin.
+    row_groups = _ribbon_row_groups(ribbons)
+    fs_max, fs_min, seam, band = 10.0, 7.0, _SIG_RIB_SEAM, _SIG_RIB_BAND
+    x_l0s = (46.0, 42.0)
+    x_r3s = (449.0, 445.0)
+    fs = fs_max
+    for row, (lbricks, rbricks) in enumerate(row_groups):
+        # 0.1 px of slack absorbs the rounded Act III dock so a group fitted to its budget never crosses it.
+        fs = min(fs, _ribbon_font_size(
+            ge, [(lbricks, rbricks)], _ID_LEFT_LIMIT - (x_l0s[row] - 8.0) - 0.1, _ID_SAFE[2] - x_r3s[row] - 0.1, fs_max, 0.0,
+        ))
+    fs = max(fs_min, fs)
+
+    for row, (lbricks, rbricks) in enumerate(row_groups):
         y = 109 + 24 * row
-        for side, phrase in enumerate(phrases):
-            if not phrase.strip():
-                continue
-            x = (46 if not side else 140) - row * 4
-            split = -8 if not side else 309
-            color = theme.accent_alt if row else theme.accent
-            bg = "var(--sc-alt)" if row else "var(--sc-strip-bg)"
-            fg = ink if row else "var(--sc-strip-fg)"
-            tick = 2 if side else 4
-            parts.append(_IdentityPart("t", x + 2 + tick / 2, y + 8.5, split,
-                                       f'<path d="M{x} {y + 17}l4-17h{tick}l-4 17Z" fill="{color}"/>'))
-            x += tick + 2
-            label, w = ge.text_use_g(phrase.strip().upper(), x + 6, y + 12, 10, fg, glyph_defs, "bebas", .1, max_w=77)
-            width = 86 if not side else min(84, round(w) + 8)
-            parts.append(_IdentityPart("r", x + 2 + width / 2, y + 8.5, split,
-                                       f'<path d="M{x} {y + 17}l4-17h{width}l-4 17Z" fill="{bg}"/>{label}'))
+        color_a = theme.accent_alt if row else theme.accent
+        bg = "var(--sc-alt)" if row else "var(--sc-strip-bg)"
+        fg = ink if row else "var(--sc-strip-fg)"
+
+        def _add_band(bx: float, split: float) -> float:
+            d = f"M{bx:.1f} {y + 17}l{band:g}-17h{band:g}l-{band:g} 17Z"
+            parts.append(_IdentityPart("r", (bx, y, bx + 2.0 * band, y + 17), split, f'<path d="{d}" fill="{color_a}"/>'))
+            return bx + 2.0 * band + seam
+
+        def _add_word(bx: float, label: str, split: float) -> float:
+            bw = _ink_width(ge, label, fs) + 6.5
+            d = f"M{bx:.1f} {y + 17}l4-17h{bw:.1f}l-4 17Z"
+            plate = f'<path d="{d}" fill="{bg}"/>'
+            label_g, _ = ge.text_use_g(
+                label.upper(), bx + 4.8, y + 12.1, fs, fg, glyph_defs, "bebas", .1,
+                max_w=bw - 6.0, min_condense=.68,
+            )
+            parts.append(_IdentityPart("r", (bx, y, bx + bw + 4.0, y + 17), split, plate + label_g))
+            return bx + bw + 4.0 + seam
+
+        cur = _add_band(x_l0s[row], -8.0)
+        for lb in lbricks:
+            cur = _add_word(cur, lb, -8.0)
+        x_r0 = cur
+        split_r = round(x_r3s[row] - x_r0, 2)
+        cur = _add_band(x_r0, split_r)
+        for rb in rbricks:
+            cur = _add_word(cur, rb, split_r)
     return parts
 
 
-# Head centres at the start and at the midpoint of each 100 ms cel, in card coordinates.
-# Interpolate the pressure source continuously even though the background changes in steps.
-_ID_HEADS = (
-    ((416, 86), (394, 116), (324, 120), (246, 88), (175, 84), (159, 91)),
-    ((159, 91), (194, 72), (220, 64), (271, 65), (289, 94), (312, 86)),
-    ((312, 86), (320, 80), (326, 66), (409, 116), (418, 90), (416, 86)),
-)
+# Character head anchors & capsule-flow transition metadata for the 626x174 full-card stage.
+# The baked `id_strips.json` carries `hold_heads` and `motion_heads`, with these card-coordinate defaults.
+_ID_HOLD_FALLBACK = {"1": [425.7, 94.0], "2": [219.6, 86.4], "3": [294.7, 81.4]}
+_ID_MOTION_FALLBACK = {
+    "1": [[412.9, 127.1], [370.6, 120.6], [254.1, 92.3], [241.8, 79.7]],
+    "2": [[196.4, 100.2], [233.4, 118.9], [266.0, 79.2], [291.4, 106.8]],
+    "3": [[324.3, 99.1], [422.2, 52.9], [419.6, 90.7], [423.5, 109.2]],
+}
 
 
-def _id_motion(part: _IdentityPart, act: int) -> list[tuple[float, float, float, float, float]]:
-    """Sample a pressure impulse and a damped spring. Return time, dx, dy, torque and area-preserving stretch."""
-    heads = _ID_HEADS[act]
-    x0, x1 = part.docks[act:act + 2]
-    x, y = part.x + x0, part.y
-    glyph, tick = part.kind == "g", part.kind == "t"
-    crossing = abs(x1 - x0) > 100
-    normal = -1 if act == 0 else 1
-    distance = math.hypot(x - heads[0][0], y - heads[0][1])
-    # Pressure travels across the lettering at 1 / .38 px per ms. Ticks release ahead of their plates.
-    delay = .38 * (distance - (170, 130, 110)[act]) - 9 * tick
-    start = (-100, -106, -184)[act] + delay
-    lift = start + 105
-    period = (355, 354, 317)[act]
-    if act == 0 and not glyph:
-        # The low pounce puts the chin at y=143 in cel 2. Bank the strips until the head rises in cel 3.
-        lift += 135
-        period = 310
-    if not crossing:
-        # The near bank also yields under the landing, then springs back without changing lanes.
-        lift += 170 if act == 1 else 80
-        period = 226
-    if act == 2:
-        lift = min(lift, 399 - period - 108)  # Finish docking before the loop boundary.
-    end = lift + period + 108
+def _capsule_flow_field(px: float, py: float, heads: list[list[float]], u: float) -> tuple[float, float, float, float]:
+    """2D multi-circle capsule potential-flow repulsion + torque + area-preserving stretch at point (px, py).
 
-    def pose(t: float) -> tuple[float, float, float, float, float]:
-        if t <= lift - 105:
-            return t, x0, 0, 0, 1
-        if t >= end - 1e-6:
-            return t, x1, 0, 0, 1
-        u = max(0.0, (t - lift) / period)
-        # Exact step response of x'' + 2*zeta*omega*x' + omega^2*(x-home) = 0.
-        # First extremum at u=1. The remaining energy is captured by the dock.
-        phase = math.pi * u
-        damping = 1.31 if crossing else .74
-        spring = math.exp(-damping * phase) * (math.cos(phase) + damping * math.sin(phase))
-        settle = min(1.0, (end - t) / 108)
-        dx = x1 + (x0 - x1) * spring * settle
-        f = min(4.999, max(0.0, t / 100 + .5))
-        i = int(f)
-        cx, cy = (a + (b - a) * (f - i) for a, b in zip(heads[i], heads[i + 1]))
-        rx = part.x + dx - cx
-        strength = math.exp(-.5 * ((rx / 205) ** 2 + ((y - cy) / 123) ** 2))
-        load = math.sin(math.pi / 2 * min(1.0, (t - lift + 105) / 105)) ** 2
-        kick = load * math.exp(-28 * u * u) * (.44 + strength)
-        # Repel radially, then bend round the head. The upper and lower lanes have separate clearances.
-        dx += kick * (14 if tick else 9) * math.tanh(rx / 66)
-        if crossing:
-            fly = min(1.0, max(0.0, (t - lift + 56) / 122)) * min(1.0, max(0.0, (.89 - u) / .33))
-            pressure = load * math.exp(-.5 * (max(0.0, abs(rx) - 75) / 79) ** 2)
-            bend = max(fly * (.8 + .19 * strength), pressure) * min(1.0, max(0.0, (.94 - u) / .25))
-            if glyph:
-                lane = (38, 24, 24)[act] + 6 * math.sin(part.x * .056)
-            else:
-                lane = 140 if y < 130 else 160
-            dy = (lane - y) * bend
-            twist = math.tanh(rx / 72) * bend
-            stretch = .25 * bend - .19 * kick
-            if not glyph:
-                stretch *= .7
+    Capsules represent the catgirl head, torso/extended paw, and trailing tail wake along the transition path.
+    """
+    hs = heads[0]
+    he = heads[-1]
+    times = (0.0, 0.18, 0.42, 0.66, 0.90, 1.0)
+    uu = max(0.0, min(1.0, u))
+    hx, hy = hs[0], hs[1]
+    for i in range(len(times) - 1):
+        if times[i] <= uu <= times[i + 1]:
+            seg = max(1e-6, times[i + 1] - times[i])
+            r = (uu - times[i]) / seg
+            a = heads[i] if i < len(heads) else he
+            b = heads[i + 1] if i + 1 < len(heads) else he
+            hx = a[0] + (b[0] - a[0]) * r
+            hy = a[1] + (b[1] - a[1]) * r
+            break
+    # Smooth travel direction from the nearby path samples.
+    i0 = min(len(heads) - 1, max(0, int(uu * (len(heads) - 1) - 0.5)))
+    i1 = min(len(heads) - 1, i0 + 1)
+    vx = heads[i1][0] - heads[i0][0]
+    vy = heads[i1][1] - heads[i0][1]
+    vl = math.hypot(vx, vy)
+    if vl < 1e-3:
+        vx, vy = (0.0, 1.0)
+        vl = 1.0
+    dx_n, dy_n = vx / vl, vy / vl
+
+    # Capsule set local to the moving catgirl.
+    hx0, hy0 = hx - 4 * dx_n, hy - 2 * dy_n
+    segs = [
+        (hx0, hy0, hx0, hy0, 45.0),                                        # head circle
+        (hx - 10 * dx_n, hy + 34.0, hx + 58 * dx_n, hy + 26.0, 36.0),      # torso + forward pounce paw
+        (hx - 38 * dx_n, hy + 24.0, hx - 84 * dx_n - 14 * dy_n, hy + 10.0 + 18 * dx_n, 27.0),  # tail wake
+    ]
+    fx = 0.0
+    fy = 0.0
+    torque = 0.0
+    stretch = 0.0
+    for ax, ay, bx, by, rad in segs:
+        abx, aby = bx - ax, by - ay
+        ab2 = abx * abx + aby * aby
+        if ab2 < 1e-6:
+            cx, cy = ax, ay
         else:
-            bend = load * spring * (.64 + strength)
-            dy = (-11 if glyph else 7) * bend
-            twist = normal * bend
-            stretch = -.1 * bend
-        torque = (twist - normal * kick * .8) * (19 if glyph else 22 if tick else 3)
-        return t, dx, dy, torque, 1 + stretch
+            tt = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / ab2))
+            cx, cy = ax + abx * tt, ay + aby * tt
+        rx, ry = px - cx, py - cy
+        dist = math.hypot(rx, ry)
+        if dist < 1e-4:
+            nx, ny = (0.0, -1.0)
+            dist = 1e-4
+        else:
+            nx, ny = rx / dist, ry / dist
+        surface = max(0.0, dist - rad)
+        infl = math.exp(-0.5 * (surface / 148.0) ** 2)
+        if surface <= 0.0:
+            infl = 1.15
+        along = nx * dx_n + ny * dy_n
+        cross = nx * dy_n - ny * dx_n
+        push = infl * (1.0 + 0.42 * along)
+        tang_x, tang_y = -ny, nx
+        # Streamline splits around the capsule: radial pressure + tangential swirl, opposite on each flank.
+        swirl = 0.62 * cross * math.copysign(1.0, 1.0)
+        amp = 30.0 * push
+        fx += amp * (nx + tang_x * swirl * 0.55)
+        fy += amp * (ny + tang_y * swirl * 0.55)
+        torque += infl * (11.5 * math.tanh(2.1 * cross) + 3.0 * along)
+        stretch += infl * (0.155 * (0.5 + 0.5 * math.cos(2.0 * math.atan2(ny, nx) - math.atan2(dy_n, dx_n))) - 0.035)
+    # Far-field wake breeze keeps every height lane in motion around the full-card pass.
+    far = 1.0 / (1.0 + ((px - hx) ** 2 + (py - hy) ** 2) / (230.0 ** 2))
+    fx += 6.0 * far * dx_n
+    fy += (-7.0 if uu < 0.55 else 6.0) * far * (1.0 - 0.35 * uu)
+    torque += -7.5 * far * (1.0 - uu)
+    stretch += 0.035 * far * math.cos(2.0 * uu * math.pi)
+    return fx, fy, max(-24.0, min(24.0, torque)), max(-0.16, min(0.20, stretch))
 
-    if crossing:
-        samples = (-105, 0, 62, 124, 190, 257, period, period + 108)
-    else:
-        samples = (-105, 0, period, period + 108)
-    return [pose(lift + t) for t in samples]
+
+def _id_path_heads(act: int, motion_data: dict[str, Any]) -> list[list[float]]:
+    hh = motion_data.get("hold_heads") or _ID_HOLD_FALLBACK
+    mh = motion_data.get("motion_heads") or _ID_MOTION_FALLBACK
+    k0, k1 = ((1, 2), (2, 3), (3, 1))[act]
+    start = list(hh[str(k0)])
+    end = list(hh[str(k1)])
+    mids = [list(p) for p in mh.get(str(act + 1), _ID_MOTION_FALLBACK[str(act + 1)])]
+    return [start] + mids + [end]
+
+
+def _id_rest_capsules(act: int, motion_data: dict[str, Any]) -> list[tuple[float, float, float, float, float]]:
+    hh = motion_data.get("hold_heads") or _ID_HOLD_FALLBACK
+    k = act + 1
+    hx, hy = hh[str(k)]
+    if k == 1:
+        return [(hx, hy, hx, hy, 44.0), (hx - 16, hy + 34, hx - 22, hy + 78, 40.0), (hx + 46, hy + 52, hx + 80, hy + 76, 32.0)]
+    if k == 2:
+        return [(hx, hy, hx, hy, 44.0), (hx - 8, hy + 34, hx - 18, hy + 80, 40.0), (hx + 67, hy - 26, hx + 67, hy - 26, 30.0)]
+    return [(hx, hy, hx, hy, 44.0), (hx, hy + 34, hx + 4, hy + 82, 42.0), (hx - 55, hy + 70, hx + 50, hy + 80, 30.0)]
+
+
+def _id_point_capsule_distance(px: float, py: float, caps: list[tuple[float, float, float, float, float]]) -> tuple[float, float, float]:
+    best = 1e9
+    bx, by = px, py
+    for ax, ay, cx, cy, rad in caps:
+        abx, aby = cx - ax, cy - ay
+        ab2 = abx * abx + aby * aby
+        if ab2 < 1e-6:
+            qx, qy = ax, ay
+        else:
+            tt = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / ab2))
+            qx, qy = ax + abx * tt, ay + aby * tt
+        d = math.hypot(px - qx, py - qy) - rad
+        if d < best:
+            best, bx, by = d, qx, qy
+    return best, px - bx, py - by
 
 
 def _id_transform(dx: float, dy: float, angle: float, stretch: float) -> str:
     """Bake translate · rotate · scale(s,1/s) about the local pivot into one compact CSS matrix."""
     if abs(dy) < .05 and abs(angle) < .05 and abs(stretch - 1) < .005:
-        return f"translate({round(dx, 1):g}px)" if dx else "none"
+        return f"translate({round(dx, 2):g}px)" if abs(dx) > 1e-4 else "translate(0px)"
     radians = math.radians(angle)
     c, s = math.cos(radians), math.sin(radians)
     values = [c * stretch, s * stretch, -s / stretch, c / stretch, dx, dy]
-    # Keep subpixel precision at the docks. Pixel rounding during flight leaves room for the idle cels.
-    nums = [f"{round(v, 2 if i < 4 else 0) or 0:g}" for i, v in enumerate(values)]
+    nums = [f"{round(v, 3) or 0:g}" for v in values[:4]] + [f"{round(v, 2) or 0:g}" for v in values[4:]]
     return "matrix(" + ",".join(nums).replace("-0.", "-.").replace(",0.", ",.") + ")"
 
 
-def _identity_motion(parts: list[_IdentityPart], theme: ThemeSpec, hold_ms: float, act_ms: float) -> tuple[str, str, str]:
-    """Keep all bindings at EOF. The first pose is also the unanimated reduced-motion fallback."""
+def _id_rest_transform(dock: float) -> str:
+    return "translate(0px)" if abs(dock) < 1e-4 else f"translate({round(dock, 2):g}px)"
+
+
+def _identity_motion(
+    parts: list[_IdentityPart], theme: ThemeSpec, hold_ms: float, act_ms: float, motion_data: dict[str, Any],
+) -> tuple[str, str, str]:
+    """Keep all bindings at EOF. First/last stops are exact 0.0 px closure; all 3 acts keep >=1.8s still windows."""
     css, boot, wordmark, ribbons = [], [], [], []
     sparks = ("M0-4 3 0 0 4-3 0Z", "M0-6 1-1 5 0 1 1 0 6-1 1-5 0-1-1Z", "M-4 2l3-4h6L2 2Z")
     colors = (theme.accent, theme.accent_alt, "#F3EEFF")
-    # Share the ejection curve in each moving body's local frame. Even a one-letter handle
-    # with two short, unsplit phrases gets eight sparks.
     emitters = [i for i, part in enumerate(parts) if part.kind != "r"]
     if len(emitters) < 8:
         emitters.extend(i for i, part in enumerate(parts) if part.kind == "r")
     emitters = (emitters * 2)[:max(8, min(len(emitters), 14))]
+    cycle = 3.0 * act_ms
+    trans_ms = act_ms - hold_ms
+    ripple_start = hold_ms - 420.0
+    ripple_peak = hold_ms - 290.0
+    ripple_end = hold_ms - 150.0
+
+    # Pick up to 4 closest edge-adjacent particles per act for the soft near-field breathing ripple (1.2..2.2 px).
+    rest_caps = {a: _id_rest_capsules(a, motion_data) for a in range(3)}
+    ripple_map: dict[tuple[int, int], tuple[float, float]] = {}
+    for a in range(3):
+        scored: list[tuple[float, int, float, float]] = []
+        for i, part in enumerate(parts):
+            hx = part.x + part.docks[a]
+            dist, vx, vy = _id_point_capsule_distance(hx, part.y, rest_caps[a])
+            scored.append((dist, i, vx, vy))
+        scored.sort(key=lambda t: t[0])
+        for rank, (dist, i, vx, vy) in enumerate(scored[:3]):
+            mag = max(1.2, min(2.2, 1.25 + 0.95 * math.exp(-max(0.0, dist) / 95.0) - 0.08 * rank))
+            dl = math.hypot(vx, vy) or 1.0
+            # Bias horizontal retreat to keep text rows readable; preserve small vertical breathing component.
+            rx = mag * (vx / dl)
+            ry = mag * (vy / dl) * 0.55
+            nm = math.hypot(rx, ry)
+            if nm < 1.2:
+                rx, ry = mag * (1.0 if hx > 313 else -1.0), 0.35 * mag
+                nm = math.hypot(rx, ry)
+            rx *= mag / nm
+            ry *= mag / nm
+            # Keep the horizontal retreat clear of same-row neighbours (long handles pack chunks
+            # within a pixel); the vertical component carries the magnitude instead.
+            me = (part.box[0] + part.docks[a], part.box[1], part.box[2] + part.docks[a], part.box[3])
+            gaps = [
+                (me[0] - o.box[2] - o.docks[a]) if (o.box[0] + o.docks[a]) < me[0] else (o.box[0] + o.docks[a] - me[2])
+                for k, o in enumerate(parts) if k != i and o.box[1] < me[3] and o.box[3] > me[1]
+            ]
+            room = (min(gaps) if gaps else 1e9) - 0.3
+            if room < abs(rx):
+                rx = math.copysign(max(0.0, room), rx)
+                ry = math.copysign(math.sqrt(max(mag * mag - rx * rx, 0.25)), ry)
+            ripple_map[(i, a)] = (rx, ry)
+
     for index, part in enumerate(parts):
         name = f"{part.kind}{index}"
-        stops: list[tuple[list[str], str]] = []
-        for act in range(3):
-            for t, *pose in _id_motion(part, act):
-                pct = (act * act_ms + hold_ms + t) / (3 * act_ms) * 100
-                transform = _id_transform(*pose)
-                # Group the two ends of a reading hold without dropping either time anchor.
-                if not stops or stops[-1][1] != transform:
-                    stops.append(([], transform))
-                stops[-1][0].append(f"{round(pct, 2):g}%")
-        frames = "".join(f'{",".join(times)}{{transform:{transform}}}' for times, transform in stops)
+        docks = part.docks
+        stops: list[tuple[float, str]] = [(0.0, _id_rest_transform(docks[0]))]
+
+        def add_hold_and_ripple(a: int) -> None:
+            t0 = a * act_ms
+            rtf = _id_rest_transform(docks[a])
+            if (index, a) in ripple_map:
+                rx, ry = ripple_map[(index, a)]
+                stops.append((t0 + ripple_start, rtf))
+                stops.append((t0 + ripple_peak, _id_transform(docks[a] + rx, ry, 0.0, 1.0)))
+                stops.append((t0 + ripple_end, rtf))
+                stops.append((t0 + hold_ms, rtf))
+            else:
+                stops.append((t0 + hold_ms, rtf))
+
+        def add_transition(a: int) -> None:
+            t_start = a * act_ms + hold_ms
+            dock0, dock1 = docks[a], docks[a + 1]
+            heads = _id_path_heads(a, motion_data)
+            if a < 2:
+                offs = (130.0, 360.0, 580.0)
+                springs = (0.44, 1.10, 1.0)
+                decays = (1.0, 0.42, 0.0)
+            else:
+                offs = (110.0, 260.0, 400.0)
+                springs = (0.48, 1.08, 1.0)
+                decays = (1.0, 0.45, 0.0)
+            for off, sp, dec in zip(offs, springs, decays):
+                t_abs = t_start + off
+                if off >= 400.0 - 1e-6 and abs(sp - 1.0) < 1e-6:
+                    tf = _id_rest_transform(dock1)
+                else:
+                    base_x = dock0 + (dock1 - dock0) * sp
+                    u_f = min(1.0, off / trans_ms)
+                    # Field point follows the unperturbed particle location to produce true 2D lane split.
+                    fx, fy, ang, st = _capsule_flow_field(part.x + base_x, part.y, heads, u_f)
+                    # Roaming ink soft-limits to the canvas so no block is ever cut by an edge.
+                    dx, dy = _bounded_shift(
+                        part.box, base_x + (fx * dec if dec > 0.0 else 0.0), fy * dec * _INK_LIFT, ang * dec, 1.0 + st * dec, _ID_FLIGHT_BOUNDS,
+                    )
+                    tf = _id_transform(dx, dy, ang * dec, 1.0 + st * dec)
+                stops.append((t_abs, tf))
+
+        # Act I hold -> 1->2 transition -> Act II dock
+        if (index, 0) in ripple_map:
+            r0 = _id_rest_transform(docks[0])
+            rx0, ry0 = ripple_map[(index, 0)]
+            stops.extend([
+                (ripple_start, r0),
+                (ripple_peak, _id_transform(docks[0] + rx0, ry0, 0.0, 1.0)),
+                (ripple_end, r0),
+                (hold_ms, r0),
+            ])
+        else:
+            stops.append((hold_ms, _id_rest_transform(docks[0])))
+        add_transition(0)
+        stops.append((act_ms + 180.0, _id_rest_transform(docks[1])))
+        # Act II hold -> 2->3 transition -> Act III dock
+        if (index, 1) in ripple_map:
+            r1 = _id_rest_transform(docks[1])
+            rx1, ry1 = ripple_map[(index, 1)]
+            stops.extend([
+                (act_ms + ripple_start, r1),
+                (act_ms + ripple_peak, _id_transform(docks[1] + rx1, ry1, 0.0, 1.0)),
+                (act_ms + ripple_end, r1),
+                (act_ms + hold_ms, r1),
+            ])
+        else:
+            stops.append((act_ms + hold_ms, _id_rest_transform(docks[1])))
+        add_transition(1)
+        stops.append((2 * act_ms + 180.0, _id_rest_transform(docks[2])))
+        # Act III hold -> 3->1 transition -> exact loop closure at home
+        if (index, 2) in ripple_map:
+            r2 = _id_rest_transform(docks[2])
+            rx2, ry2 = ripple_map[(index, 2)]
+            stops.extend([
+                (2 * act_ms + ripple_start, r2),
+                (2 * act_ms + ripple_peak, _id_transform(docks[2] + rx2, ry2, 0.0, 1.0)),
+                (2 * act_ms + ripple_end, r2),
+                (2 * act_ms + hold_ms, r2),
+            ])
+        else:
+            stops.append((2 * act_ms + hold_ms, _id_rest_transform(docks[2])))
+        add_transition(2)
+        stops.append((cycle, _id_rest_transform(docks[0])))
+
+        # Sort and merge consecutive identical poses into grouped stops (strictly increasing percentages).
+        stops.sort(key=lambda t: t[0])
+        merged: list[tuple[list[float], str]] = []
+        for t_abs, tf in stops:
+            if merged and merged[-1][1] == tf:
+                if t_abs - merged[-1][0][-1] > 1e-6:
+                    merged[-1][0].append(t_abs)
+            else:
+                if merged and t_abs - merged[-1][0][-1] <= 1e-6:
+                    merged[-1] = ([t_abs], tf)
+                else:
+                    merged.append(([t_abs], tf))
+
+        def fmt_pct(t_abs: float) -> str:
+            pct = (t_abs / cycle) * 100.0
+            if abs(pct) < 1e-6:
+                return "0%"
+            if abs(pct - 100.0) < 1e-6:
+                return "100%"
+            return f"{pct:.1f}".rstrip("0").rstrip(".") + "%"
+
+        frames = "".join(
+            f'{",".join(fmt_pct(t) for t in ts)}{{transform:{tf}}}' for ts, tf in merged
+        )
         css.append(f'@keyframes {name}{{{frames}}}')
-        boot.append(f".{name}{{animation:{name} {3 * act_ms / 1000:g}s linear infinite}}")
+        boot.append(f".{name}{{animation:{name} {cycle / 1000:g}s linear infinite}}")
         particle = ""
         for k, parent in enumerate(emitters):
             if parent != index:
@@ -3443,7 +4454,10 @@ def build_identity_signature_svg(
         sh_b64 = strips["static_holds_b64"][str(act_idx)]
         sz_h_1row = f"{(hold_w / svg_w) * 100.0:.4f}% 100%"
         xp_h_st = x_pct(static_hold_x0s.get(act_idx, hold_x0_default), hold_w)
-        static_ink = "".join(f'<g transform="translate({p.docks[act_idx - 1]:g})">{p.svg}</g>' for p in parts)
+        static_ink = "".join(
+            f'<g class="{p.kind}{i}" transform="translate({p.docks[act_idx - 1]:g})">{p.svg}</g>'
+            for i, p in enumerate(parts)
+        )
         if signature_theme == "light":
             st_1_b64, _, _ = _encode_id_stage_svg_strip(theme, light_border, acts=(act_idx - 1,))
             st_css = f'    svg{{{light_vars};--bg-st:url("data:image/svg+xml;base64,{st_1_b64}")}}'
@@ -3621,7 +4635,11 @@ def build_identity_signature_svg(
         kf_stops.append(f"{pct}{{background-position:{pos}}}")
         last_t = t_ms
 
-    motion_css, motion_boot, moving_ink = _identity_motion(parts, theme, hold_ms, act_ms)
+    motion_data = {
+        "hold_heads": strips.get("hold_heads") or _ID_HOLD_FALLBACK,
+        "motion_heads": strips.get("motion_heads") or _ID_MOTION_FALLBACK,
+    }
+    motion_css, motion_boot, moving_ink = _identity_motion(parts, theme, hold_ms, act_ms, motion_data)
     esc_star_fg = (
         f'<g class="sig-esc-star"><path d="{star}" fill="{theme.stage_light}"/>'
         f'<path d="{star}" fill="{theme.accent}" transform="scale(.65)"/></g>'
@@ -3779,14 +4797,14 @@ def main() -> None:
         type=Path,
         action="append",
         default=None,
-        help="Optional <=200KB pure-<path> 680x174 2.5D evergreen identity signature output path (.svg, .png, or .webp; repeatable)",
+        help="Optional <=200KB pure-<path> 626x174 2.5D evergreen identity signature output path (.svg, .png, or .webp; repeatable)",
     )
     ap.add_argument(
         "--identity-signature-dark-output",
         type=Path,
         action="append",
         default=None,
-        help="Optional always-dark <=200KB pure-<path> 680x174 2.5D evergreen identity signature output path (.svg, .png, or .webp; repeatable)",
+        help="Optional always-dark <=200KB pure-<path> 626x174 2.5D evergreen identity signature output path (.svg, .png, or .webp; repeatable)",
     )
     ap.add_argument(
         "--signature-theme",
