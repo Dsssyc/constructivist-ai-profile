@@ -51,34 +51,22 @@ CHAR_IDLE_CHOREO: dict[str, dict[str, object]] = {
                 ["p3_i0", 220], ["p3", 160],
             ],
         },
-        # 100% Unsplit full-width (`360 x 174` on compact `626 x 174` card) <= 200 KB `signature-lite.svg` 9-tile spec
-        # (2 smooth bidirectional pendulum waves over 2,600 ms hold + 4-cel 400 ms 0.90x Retina mid-action transition = 3,000 ms/act, 9,000 ms cycle!):
+        # The 548 x 142 identity signature keeps two 1,300 ms breeze cycles per hold.
+        # Share the middle rest and leave the master visible at both ends of the flight.
         "id_unsplit_spec": {
             "hold_ms": 2600,
             "trans_ms": 400,
-            "ret_hold": 0.94,
-            "hold_q": 46,
-            "hold_alpha_q": 65,
-            "ret_cel": 0.88,
-            "cel_q": 51,
-            "cel_alpha_q": 67,
-            "frames": ["p1_i0", "p1_i1", "p2_i0", "p2_i2", "p3_i0", "p3_i2"],
+            "ret_hold": 1.38,
+            "hold_q": 76,
+            "hold_alpha_q": 88,
+            "ret_cel": 0.72,
+            "cel_q": 46,
+            "cel_alpha_q": 65,
+            "frames": ["p1_i1", "p2_i2", "p3_i2"],
             "sequences": {
-                "1": [
-                    ["p1", 160],
-                    ["p1_i0", 290], ["p1", 240], ["p1_i1", 340], ["p1", 240],
-                    ["p1_i0", 290], ["p1", 240], ["p1_i1", 350], ["p1", 240], ["p1_i0", 160],
-                ],
-                "2": [
-                    ["p2", 160],
-                    ["p2_i0", 290], ["p2", 240], ["p2_i2", 340], ["p2", 240],
-                    ["p2_i0", 290], ["p2", 240], ["p2_i2", 350], ["p2", 240], ["p2_i0", 160],
-                ],
-                "3": [
-                    ["p3", 160],
-                    ["p3_i0", 290], ["p3", 240], ["p3_i2", 340], ["p3", 240],
-                    ["p3_i0", 290], ["p3", 240], ["p3_i2", 350], ["p3", 240], ["p3_i0", 160],
-                ],
+                "1": [["p1", 325], ["p1_i1", 650], ["p1", 650], ["p1_i1", 650], ["p1", 325]],
+                "2": [["p2", 325], ["p2_i2", 650], ["p2", 650], ["p2_i2", 650], ["p2", 325]],
+                "3": [["p3", 325], ["p3_i2", 650], ["p3", 650], ["p3_i2", 650], ["p3", 325]],
             },
         },
     }

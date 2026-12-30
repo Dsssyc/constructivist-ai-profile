@@ -8,15 +8,25 @@ Adapted from the AI-personification character designs by [ZipZipPipe (`lmy414/ai
 
 ## Preview (`01_gemini` · Lorem Ipsum Sample Data)
 
+**1. 3-Plate Profile Banner (`1040 × 430`)**
+
 <p align="center">
   <img src="./examples/01_gemini_profile.svg" width="100%" alt="01_gemini Constructivist Profile Showcase (Lorem Ipsum)" />
 </p>
 
+**2. Daily Dynamic Telemetry Roaming Forum Signature (`680 × 180`, external URL / GitHub Pages, particle-block collision & magnetic assembly)**
+
 <p align="center">
-  <img src="./examples/01_gemini_signature_lite.svg" width="626" alt="01_gemini Forum Identity Signature Showcase (Lorem Ipsum)" />
+  <img src="./examples/01_gemini_signature.svg" width="680" alt="01_gemini Dynamic Forum Signature Showcase (Lorem Ipsum)" />
 </p>
 
-> Shown above with synthetic `lorem-ipsum` telemetry and README-compressed character rasters (all 78 animation frames and pure vector typography preserved at ~1.9 MiB); the GitHub Action outputs full-resolution 2K character layers by default.
+**3. Evergreen Direct-Upload Identity Signature Lite (`548 × 142`, `<= 200 KB`, zero `<image>` tags, Discourse sanitizer safe)**
+
+<p align="center">
+  <img src="./examples/01_gemini_signature_lite.svg" width="548" alt="01_gemini Forum Identity Signature Showcase (Lorem Ipsum)" />
+</p>
+
+> Shown above with synthetic `lorem-ipsum` telemetry at `quality = 25` (all animation frames and pure vector typography preserved); the GitHub Action defaults to `quality = 50` (~50% byte size, `< 5 MB` GitHub Camo safe), or `quality = 100` for raw 2K character layers.
 
 ## Quick Start (GitHub Action)
 
@@ -56,9 +66,10 @@ jobs:
         with:
           output: ${{ runner.temp }}/constructivist_profile.svg
           # config: profile.toml
-          # signature_output: dist/signature.svg,dist/signature.png # Optional: 680x180 3-act pop-out animated signature SVG (auto light/dark) & static snapshot
+          # quality: 50                                              # Optional: 20..100 (default 50, ~50% size & <5 MB Camo-safe; 100 = raw 2K; 25 = compact ~2 MB)
+          # signature_output: dist/signature.svg,dist/signature.png  # Optional: 680x180 3-act roaming telemetry signature SVG (auto light/dark) & static snapshot
           # signature_dark_output: dist/signature-dark.svg          # Optional: always-dark animated signature SVG
-          # identity_signature_output: dist/signature-lite.svg      # Optional: <=200 KB (626x174, zero <image> tags) evergreen 2.5D 3-act animated identity signature
+          # identity_signature_output: dist/signature-lite.svg      # Optional: <=200 KB (548x142, zero <image> tags) evergreen 2.5D 3-act animated identity signature
           # identity_signature_dark_output: dist/signature-lite-dark.svg
 
       - name: Publish SVG to parentless output branch
@@ -94,10 +105,11 @@ Works out of the box without configuration. Add `profile.toml` to customize the 
 ```toml
 wordmark_svg = "brand/wordmark.svg" # Supports {{PRIMARY}} and {{ACCENT}} tokens
 ribbons = [
-  "SPATIAL COMPUTING  //  FLOW VISUALIZATION",
-  "MULTI-AGENT SYSTEMS  //  GRAPHICS",
+  "DISTRIBUTED SYSTEMS  //  COMPILERS",
+  "OPEN SOURCE  //  ARCHITECTURE",
 ]
 character = "01_gemini"
+quality = 50 # 20..100 (default 50; 100 for raw 2K; 25 for compact ~2 MB)
 ```
 
 ## Local CLI

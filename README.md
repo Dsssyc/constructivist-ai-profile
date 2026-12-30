@@ -8,15 +8,25 @@
 
 ## 效果预览（`01_gemini` · Lorem Ipsum 示例数据）
 
+**1. 主页三幕全量看板（`1040 × 430`）**
+
 <p align="center">
   <img src="./examples/01_gemini_profile.svg" width="100%" alt="01_gemini Constructivist Profile Showcase (Lorem Ipsum)" />
 </p>
 
+**2. 每日动态数据全卡漫游论坛签名（`680 × 180`，外链 / GitHub Pages 托管，粒子块碰撞冲散与磁吸拼装）**
+
 <p align="center">
-  <img src="./examples/01_gemini_signature_lite.svg" width="626" alt="01_gemini Forum Identity Signature Showcase (Lorem Ipsum)" />
+  <img src="./examples/01_gemini_signature.svg" width="680" alt="01_gemini Dynamic Forum Signature Showcase (Lorem Ipsum)" />
 </p>
 
-> 上方预览使用乱数假文（`lorem-ipsum`）与 README 展示压缩栅格（完整保留全部 78 帧动画与纯矢量字形，约 1.9 MiB）；实际 Action 默认输出全分辨率 2K 角色图层。
+**3. 无动态数据免洗漫游身份签名 Lite（`548 × 142`，`<= 200 KB` 零 `<image>` 标签，支持论坛直传）**
+
+<p align="center">
+  <img src="./examples/01_gemini_signature_lite.svg" width="548" alt="01_gemini Forum Identity Signature Showcase (Lorem Ipsum)" />
+</p>
+
+> 上方预览使用乱数假文（`lorem-ipsum`）并以 `quality = 25` 生成（完整保留全部帧与纯矢量字形）；实际 Action 默认以 `quality = 50` 输出（约半体积、`< 5 MB` 兼容 GitHub Camo 代理），也可设为 `100` 直出无损 2K 角色图层。
 
 ## 快速使用（GitHub Action）
 
@@ -56,9 +66,10 @@ jobs:
         with:
           output: ${{ runner.temp }}/constructivist_profile.svg
           # config: profile.toml
-          # signature_output: dist/signature.svg,dist/signature.png # 可选：680x180 论坛三幕破框动态 SVG 签名（自动明暗双主题）与静态快照
+          # quality: 50                                              # 可选：20..100（默认 50，约半体积且 <5 MB 过 Camo；100 为原始 2K；25 为约 2 MB 轻量档）
+          # signature_output: dist/signature.svg,dist/signature.png  # 可选：680x180 论坛三幕全卡漫游动态数据 SVG 签名与静态快照
           # signature_dark_output: dist/signature-dark.svg          # 可选：固定暗色版动态 SVG 签名
-          # identity_signature_output: dist/signature-lite.svg      # 可选：<=200 KB 无动态数据 2.5D 三幕破框身份签名 SVG（626x174，零 <image> 标签，兼容论坛上传清洗）
+          # identity_signature_output: dist/signature-lite.svg      # 可选：<=200 KB 无动态数据 2.5D 三幕破框身份签名 SVG（548x142，零 <image> 标签，兼容论坛上传清洗）
           # identity_signature_dark_output: dist/signature-lite-dark.svg
 
       - name: Publish SVG to parentless output branch
@@ -94,10 +105,11 @@ jobs:
 ```toml
 wordmark_svg = "brand/wordmark.svg" # 支持 {{PRIMARY}}、{{ACCENT}} 主题色占位符
 ribbons = [
-  "SPATIAL COMPUTING  //  FLOW VISUALIZATION",
-  "MULTI-AGENT SYSTEMS  //  GRAPHICS",
+  "DISTRIBUTED SYSTEMS  //  COMPILERS",
+  "OPEN SOURCE  //  ARCHITECTURE",
 ]
 character = "01_gemini"
+quality = 50 # 20..100（默认 50；100 直出 2K 原图；25 轻量压缩）
 ```
 
 ## 本地运行

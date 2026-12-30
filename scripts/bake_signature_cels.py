@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Pre-bake 680x180 forum signature 2.5D Pop-Out Follow-Cam hold & transition mini-cels (`sig_cels/`).
+"""Pre-bake 680x180 full-card 3-station 2.5D pop-out signature cels (`sig_cels/`).
 
-Maps a character's 1040x430 banner holds (`holds/`) and 2-koma transition cels (`cels/`)
-through a smooth, endpoint-locked 2D Follow-Cam trajectory into the 2.5D pop-out window
-(`x in [356, 680], y in [0, 178]`, unclipped across top `y < 18`, right `x > 672`, and left diagonal divider!).
+Maps a character's banner holds (`holds/`) and 2-koma transition cels (`cels/`) through a smooth
+2D trajectory across the full `680 x 178.5` card stage (`inner card x=14..666, y=18..178.5`), letting
+the silhouette break freely across the left, top, and right card edges: right station (Act I),
+left station (Act II), and dead-center spotlight station (Act III).
 """
 from __future__ import annotations
 
 import argparse
 import base64
 import json
+import math
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -22,39 +24,31 @@ from PIL import Image
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHARS_DIR = REPO_ROOT / "assets/characters"
 
-# Unclipped 2.5D pop-out window for 680x180 daily WebP-cel signature (`sig_cels/*.webp`)
-STAGE_X0 = 356.0
+# Full-card 2.5D pop-out stage for 680x180 daily WebP-cel signature (`sig_cels/*.webp`):
+# Inner card frame is x=14..666, y=18..178.5 (left/top/right 2.5D skyline margins).
+STAGE_X0 = 0.0
 STAGE_Y0 = 0.0
-STAGE_W = 324.0
-STAGE_H = 178.0
+STAGE_W = 680.0
+STAGE_H = 178.5
 
-# 626x174 full-card playground 2.5D pop-out sub-viewports for Discourse-upload-safe CSS-background strips (`id_strips.json`):
-# Unified wide card is x=18..556 (width 538), y=36..168 (height 132), with 18px left sky, 36px top sky, and 70px right sky
-# so the catgirl roams across Right (Act I) -> Far-Left (Act II) -> Mid-Right (Act III) with uncut 2.5D pop-out on all 3 sides!
-ID_SVG_W = 626.0
-ID_SVG_H = 174.0
-ID_FLOOR_Y = 168.0
-ID_DIV_TOP_X = 304.0
-ID_DIV_BOT_X = 274.0
-ID_HOLD_X0 = 306.0
-ID_HOLD_W = 320.0   # Per-row x0 roams freely across [0 .. 306] (width 320) via CSS background-position-x!
-ID_CEL_X0 = 306.0
-ID_CEL_W = 320.0    # Per-cel x0 follows natural parabolic trajectory across [0 .. 306] (width 320)!
-ID_CRYS_X0 = 254.0
-ID_CRYS_W = 66.0    # Act II full-scale (0.258) left-perch floating twin crystal window x = 254..320
+# The 548x142 identity card spans x=18..478, y=42..136. Each hold row has its own
+# horizontal berth. The transition strip shares one face pivot for the continuous CSS pan.
+ID_SVG_W = 548.0
+ID_SVG_H = 142.0
+ID_FLOOR_Y = 136.0
+ID_HOLD_W = 320.0
+ID_CEL_PIVOT = 200.0
+ID_CEL_W = 400.0
+ID_CRYS_X0 = 232.0
+ID_CRYS_W = 68.0
 
 # Mini-cel counts (SIG_CEL_COUNT spans full transition; ID_CEL_COUNT samples pure interior mid-action poses)
-SIG_CEL_COUNT = 8
+SIG_CEL_COUNT = 12
+# Keep the master above the highest resized tier. At quality 100 the renderer
+# embeds these WebPs directly instead of resampling or recompressing them.
+SIG_CEL_RETINA = 1.25
 ID_CEL_COUNT = 4
 ID_RET_STATIC = 1.46
-
-
-def _sample_cel_indices(n_total: int, n_pick: int) -> list[int]:
-    if n_total <= 0:
-        raise ValueError("Cannot sample transition cels from an empty act")
-    if n_pick <= 1 or n_total == 1:
-        return [0]
-    return [round(j * (n_total - 1) / float(n_pick - 1)) for j in range(n_pick)]
 
 
 def _sample_interior_cel_indices(n_total: int, n_pick: int) -> list[int]:
@@ -66,31 +60,53 @@ def _sample_interior_cel_indices(n_total: int, n_pick: int) -> list[int]:
     return [round((j + 1) * (n_total - 1) / float(n_pick + 1)) for j in range(n_pick)]
 
 # Per-character signature hold placements:
-# - `sig_holds`: 680x180 daily telemetry signature (card x=1.5..672, y=18..178.5)
-# - `id_holds`:  626x174 compact-card evergreen identity signature (card x=4..502, y=36..168, divider x=304..274)
+# - `sig_holds`: 680x180 daily telemetry signature (card x=14..666, y=18..178.5)
+# - `id_holds`:  548x142 evergreen identity signature (card x=18..478, y=42..136)
 CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
     "01_gemini": {
         "banner_hold_tx": {1: 368.0, 2: 24.0, 3: 182.3},
         "banner_hold_ty": -20.56,
         "banner_hold_sc": 0.44,
+        # Full-card three-station 2.5D pop-out holds (`source_px * scale + (tx, ty)`):
+        # Act I right bay (x_min >= 426, tail breaks x > 666, ears/ahoge break y < 18);
+        # Act II left bay (tail breaks x < 14, body + twin crystal stay x_max <= 300) with 1.066x head-size
+        # compensation for the smaller head in the pouncing pose;
+        # Act III dead-center V-sign spotlight (corridor x in [192, 488] for y >= 22, V-sign breaks y < 18).
         "sig_holds": {
-            1: (394.0, -11.5, 0.280),
-            2: (360.0, -18.5, 0.246),
-            3: (368.0, -11.5, 0.280),
+            1: (386.9, -9.3, 0.236),
+            2: (-26.8, -21.0, 0.2516),
+            3: (159.58, -8.8, 0.236),
         },
+        # Leave the ear tips and V-sign above the roof. Match the daily card's
+        # 1.066x compensation in Act II and keep its floating stars on a separate layer.
         "id_holds": {
-            1: (266.0, -4.0, 0.242),   # Far-Right perch (x=312..625): hair breaks 69px past right border x=556; unified nameplate on Left!
-            2: (-18.0, -16.5, 0.258),  # Far-Left perch (x=0.3..276, matched 1:1 head/eye scale!): hair breaks 18px past x=18; unified nameplate on Right!
-            3: (105.5, -4.0, 0.242),   # Dead-Center spotlight perch (x=140..441): V-sign pops 27px above y=36, cleaving Dsss | Λc & ribbons Left/Right!
+            1: (199.0, -6.5, 0.224),
+            2: (-14.0, -18.0, 0.2388),
+            3: (75.5, -6.5, 0.224),
         },
         "id_hold_x0s": {
-            1: 306.0,  # [306..626] (xp = 100%)
-            2: 0.0,    # [0..320]   (xp = 0%)
-            3: 130.0,  # [130..450] (xp = 42.484%)
+            1: ID_SVG_W - ID_HOLD_W,
+            2: 0.0,
+            3: 88.0,  # Centre the tile on the inner card, not the asymmetric skyline.
         },
+        # Sample the drawings by action beats. The last six v3 drawings already hold the perch.
+        # Heights are extrema of the face path in signature pixels, timed in fractions of the flight.
+        "sig_cel_picks": {
+            1: (0, 2, 3, 4, 5, 6, 7, 10, 12, 14, 15, 17),
+            2: (0, 1, 2, 3, 5, 6, 7, 10, 11, 13, 16, 18),
+            3: (1, 3, 5, 7, 8, 10, 12, 15, 17, 19, 21, 23),
+        },
+        "sig_arcs": {
+            1: ((.16, 106), (.34, 87), (.56, 121), (.92, 79)),
+            2: ((.27, 112), (.37, 107), (.60, 125), (.86, 104)),
+            3: ((.22, 100), (.42, 75), (.69, 108)),
+        },
+        # In a back view the skin mask follows the outstretched hand. Use the head pivot (banner px).
+        "head_pivots": {(2, 5): (430, 154), (3, 8): (648, 146), (3, 10): (587, 115)},
+        "id_face_y": ((94, 100, 82, 77), (92, 82, 93, 78), (88, 74, 80, 83)),
         "id_cel_picks": {
-            1: (3, 7, 12, 16),   # Star-hunt crouch gaze -> airborne cat pounce -> look-up chase -> upward star catch
-            2: (2, 6, 12, 16),   # 3/4 spin takeoff -> back-turn spin -> front landing bounce -> V-sign rebound
+            1: (3, 6, 12, 16),   # Star-hunt crouch gaze -> airborne cat pounce -> look-up chase -> upward star catch
+            2: (2, 5, 11, 17),   # 3/4 spin takeoff -> back-turn spin -> front landing bounce -> V-sign rebound
             3: (4, 8, 13, 19),   # Focused wind-up -> airborne back leap -> front aerial descent -> upward claw-open
         },
     }
@@ -101,7 +117,7 @@ def _head_center_and_top(rgba: np.ndarray, bx: float, by: float, sc: float) -> t
     """Measure face/upper-head (cx, cy) and highest visible pixel in 1040x430 banner coords.
 
     Prioritizes upper warm skin/eye pixels so thrown-up hair plumes during crouch landings
-    never trick Follow-Cam into pushing the character's face off the bottom of the signature card.
+    never let the head tracker push the character's face off the bottom of the signature card.
     """
     a = rgba[:, :, 3].astype(np.float32) / 255.0
     ys, xs = np.where(a > 0.15)
@@ -130,6 +146,27 @@ def _head_center_and_top(rgba: np.ndarray, bx: float, by: float, sc: float) -> t
     return cx, cy, top_y
 
 
+def _skin_tone(rgba: np.ndarray) -> np.ndarray:
+    """Measure lit skin on the source drawing, before a small hand shrinks to a few pixels."""
+    r, g, b, a = rgba.transpose(2, 0, 1)
+    red = r.astype(np.int16)
+    skin = (a == 255) & (red >= 235) & (g >= 180) & (b >= 155) & (red - b > 18) & (red - g > 10)
+    return rgba[skin, :3].mean(axis=0) if skin.any() else np.full(3, np.nan)
+
+
+def _match_cel_tone(rgba: np.ndarray, target: np.ndarray) -> None:
+    """Nudge warm opaque midtones towards the holds before premultiplying for either signature."""
+    delta = np.clip(target - _skin_tone(rgba), -14, 14)
+    if not np.isfinite(delta).all():
+        return
+    r, g, b, a = rgba.transpose(2, 0, 1)
+    mask = (a == 255) & (r > 185) & (g > 135) & (b > 110) & (r > b)
+    rgb = rgba[mask, :3].astype(np.float32)
+    # Feather out towards neutral highlights and the darker hair, shadows and outlines.
+    weight = np.clip(np.minimum((rgb[:, 0] - rgb[:, 2] - 5) / 16, (rgb[:, 2] - 110) / 45), 0, 1)
+    rgba[mask, :3] = np.rint(np.clip(rgb + weight[:, None] * delta, 0, 255)).astype(np.uint8)
+
+
 def _warp_crop_encode(
     src_rgba: np.ndarray,
     bx: float,
@@ -143,16 +180,21 @@ def _warp_crop_encode(
     alpha_q: int,
     out_webp: Path,
     tmp_dir: Path,
+    *,
+    moving: bool = False,
 ) -> list[float]:
-    """Warp premultiplied RGBA into `[432..680] x [0..180]` at `retina`, clip diagonal, crop tight bbox, encode WebP."""
-    W = round(STAGE_W * retina)
-    H = round(STAGE_H * retina)
+    """Warp premultiplied RGBA, crop the visible silhouette and encode the WebP."""
+    # Travel continues on either side of the exposure midpoint. Leave enough overscan
+    # for half a cel of motion so the moving crop never lifts off the floor or side wall.
+    margin_x, margin_y = (22, 12) if moving else (0, 0)
+    W = round((STAGE_W + 2 * margin_x) * retina)
+    H = round((STAGE_H + margin_y) * retina)
     arr = src_rgba.astype(np.float32)
     a = arr[:, :, 3:4] / 255.0
     pm = np.concatenate([arr[:, :, :3] * a, arr[:, :, 3:4]], axis=2)
 
     tot_sc = M * sc_banner * retina
-    tx_o = (M * bx + tx - STAGE_X0) * retina
+    tx_o = (M * bx + tx - STAGE_X0 + margin_x) * retina
     ty_o = (M * by + ty - STAGE_Y0) * retina
     mat = np.array([[tot_sc, 0.0, tx_o], [0.0, tot_sc, ty_o]], dtype=np.float32)
     interp = cv2.INTER_AREA if tot_sc < 1.0 else cv2.INTER_LANCZOS4
@@ -207,7 +249,7 @@ def _warp_crop_encode(
         check=True,
     )
     return [
-        round(STAGE_X0 + x0 / retina, 2),
+        round(STAGE_X0 - margin_x + x0 / retina, 2),
         round(STAGE_Y0 + y0 / retina, 2),
         round((x1 - x0) / retina, 2),
         round((y1 - y0) / retina, 2),
@@ -244,10 +286,10 @@ IDLE_2X_FILENAMES: dict[str, str] = {
 def bake_character_signature_cels(
     variant_id: str,
     hold_retina: float = 1.36,
-    cel_retina: float = 0.88,
+    cel_retina: float = SIG_CEL_RETINA,
     hold_q: int = 80,
-    cel_q: int = 60,
-    cel_alpha_q: int = 65,
+    cel_q: int = 76,
+    cel_alpha_q: int = 89,
     cels_2x_cache: Path | None = None,
     idles_2x_cache: Path | None = None,
 ) -> None:
@@ -263,8 +305,6 @@ def bake_character_signature_cels(
     idles_dir = cdir / "idles"
     out_dir = cdir / "sig_cels"
     out_dir.mkdir(parents=True, exist_ok=True)
-    for old_f in out_dir.glob("*.webp"):
-        old_f.unlink()
 
     cels_meta: dict[str, list[int]] = json.loads((cel_dir / "meta.json").read_text(encoding="utf-8"))
     idles_meta_p = idles_dir / "meta.json"
@@ -287,7 +327,9 @@ def bake_character_signature_cels(
     }
 
     hold_head: dict[int, tuple[float, float, float, float]] = {}
+    tones = {}
     for k, hk in ((1, "s1"), (2, "s2_body"), (3, "s3")):
+        tones[k] = _skin_tone(hold_rgba[hk][1])
         cx_b, cy_b, _ = _head_center_and_top(hold_rgba[hk][1], b_tx[k], b_ty, b_sc)
         mk, txk, tyk = t_holds[k]
         hold_head[k] = (cx_b, mk * cx_b + txk, cy_b, mk * cy_b + tyk)
@@ -340,85 +382,46 @@ def bake_character_signature_cels(
                 )
                 idle_baked += 1
 
-        # 3. Bake 3 x 8 Follow-Cam transition mini-cels (2D head-tracked so crouches never duck out of 180px frame)
-        ker = (1.0, 2.0, 3.0, 2.0, 1.0)
-        for v_idx, k0, k1 in ((1, 1, 2), (2, 2, 3), (3, 3, 1)):
-            m0, tx0, ty0 = t_holds[k0]
-            m1, tx1, ty1 = t_holds[k1]
-            hx0, hs0, hy0, hys0 = hold_head[k0]
-            hx1, hs1, hy1, hys1 = hold_head[k1]
-
-            cels_rgba: list[np.ndarray] = []
-            cels_box: list[tuple[float, float, float]] = []
-            raw_cxs: list[float] = []
-            raw_cys: list[float] = []
-            raw_tops: list[float] = []
-
-            n_v = len(sorted(cel_dir.glob(f"v{v_idx}_*.webp")))
-            for i in range(n_v):
-                vk = f"v{v_idx}_{i:02d}"
-                p2x_c = (cels_2x_cache / f"{vk}.png") if cels_2x_cache is not None else None
-                rgba, bx_f, by_f, sc_i = _load_frame_preferring_2x_png(cel_dir / f"{vk}.webp", cels_meta[vk], p2x_c)
-                cx_i, cy_i, top_i = _head_center_and_top(rgba, bx_f, by_f, sc_i)
-                cels_rgba.append(rgba)
-                cels_box.append((bx_f, by_f, sc_i))
-                raw_cxs.append(cx_i)
-                raw_cys.append(cy_i)
-                raw_tops.append(top_i)
-
-            pad_cx = [hx0, hx0] + raw_cxs + [hx1, hx1]
-            sm_cxs = [sum(pad_cx[i + j] * ker[j] for j in range(5)) / 9.0 for i in range(n_v)]
-            pad_cy = [hy0, hy0] + raw_cys + [hy1, hy1]
-            sm_cys = [sum(pad_cy[i + j] * ker[j] for j in range(5)) / 9.0 for i in range(n_v)]
-
-            ms: list[float] = []
-            txs: list[float] = []
-            req_tys: list[float] = []
-            min_tys: list[float] = []
-            for i in range(n_v):
-                u = (i + 1) / float(n_v + 1)
-                su = u * u * (3.0 - 2.0 * u)
-                mi = m0 + (m1 - m0) * su
-                target_hs = hs0 + (hs1 - hs0) * su
-                target_hys = hys0 + (hys1 - hys0) * su
-                tx_track = target_hs - mi * sm_cxs[i]
-                # Track 75% of vertical crouch/hop so head stays well-framed in 180px height while preserving bounce feel
-                ty_interp = ty0 + (ty1 - ty0) * su
-                ty_track = 0.25 * ty_interp + 0.75 * (target_hys - mi * sm_cys[i])
-                w0 = (1.0 - u) ** 4
-                w1 = u ** 4
-                txi = w0 * tx0 + w1 * tx1 + (1.0 - w0 - w1) * tx_track
-                tyi_raw = w0 * ty0 + w1 * ty1 + (1.0 - w0 - w1) * ty_track
-                min_ty = 1.5 - mi * raw_tops[i]
-                ms.append(mi)
-                txs.append(txi)
-                min_tys.append(min_ty)
-                req_tys.append(max(tyi_raw, min_ty))
-
-            pad_ty = [ty0, ty0] + req_tys + [ty1, ty1]
-            sm_tys = [
-                max(min_tys[i], sum(pad_ty[i + j] * ker[j] for j in range(5)) / 9.0)
-                for i in range(n_v)
-            ]
-
-            for out_idx, src_idx in enumerate(_sample_cel_indices(n_v, SIG_CEL_COUNT)):
-                sv_key = f"sv{v_idx}_{out_idx:02d}"
-                bx_i, by_i, sc_i = cels_box[src_idx]
+        # 3. Bake each drawing at its exposure midpoint. The SVG cancels this reference
+        # position and tracks the same smooth path continuously between changes of drawing.
+        picks = spec["sig_cel_picks"]
+        arcs = spec["sig_arcs"]
+        pivots = spec["head_pivots"]
+        assert isinstance(picks, dict) and isinstance(arcs, dict) and isinstance(pivots, dict)
+        flights = []
+        for v_idx, nxt in ((1, 2), (2, 3), (3, 1)):
+            m0, m1 = t_holds[v_idx][0], t_holds[nxt][0]
+            _, x0, _, y0 = hold_head[v_idx]
+            _, x1, _, y1 = hold_head[nxt]
+            arc = [(0., round(y0, 2)), *arcs[v_idx], (1., round(y1, 2))]
+            origins = []
+            if len(picks[v_idx]) != SIG_CEL_COUNT:
+                raise ValueError(f"Expected {SIG_CEL_COUNT} drawings for transition {v_idx}")
+            for j, src_idx in enumerate(picks[v_idx]):
+                vk = f"v{v_idx}_{src_idx:02d}"
+                cache = cels_2x_cache / f"{vk}.png" if cels_2x_cache else None
+                rgba, bx, by, sc = _load_frame_preferring_2x_png(cel_dir / f"{vk}.webp", cels_meta[vk], cache)
+                cx, cy, top = _head_center_and_top(rgba, bx, by, sc)
+                cx, cy = pivots.get((v_idx, src_idx), (cx, cy))
+                u = (j + .5) / SIG_CEL_COUNT
+                progress = u * u * (3 - 2 * u)
+                _match_cel_tone(rgba, (1 - progress) * tones[v_idx] + progress * tones[nxt])
+                x = x0 + (x1 - x0) * progress
+                (ta, ya), (tb, yb) = next(pair for pair in zip(arc, arc[1:]) if u <= pair[1][0])
+                t = (u - ta) / (tb - ta)
+                y = ya + (yb - ya) * t * t * (3 - 2 * t)
+                origins.append([round(x, 2), round(y, 2)])
+                scale = m0 + (m1 - m0) * progress
+                # Preserve the silhouette at the skyline even on a high hair toss.
+                ty = max(y - scale * cy, 2 - scale * top)
+                sv_key = f"sv{v_idx}_{j:02d}"
                 sig_meta[sv_key] = _warp_crop_encode(
-                    cels_rgba[src_idx],
-                    bx_i,
-                    by_i,
-                    sc_i,
-                    ms[src_idx],
-                    txs[src_idx],
-                    sm_tys[src_idx],
-                    cel_retina,
-                    cel_q,
-                    cel_alpha_q,
-                    out_dir / f"{sv_key}.webp",
-                    td,
+                    rgba, bx, by, sc, scale, x - scale * cx, ty, cel_retina, cel_q, cel_alpha_q,
+                    out_dir / f"{sv_key}.webp", td, moving=True,
                 )
+            flights.append({"x": [round(x0, 2), round(x1, 2)], "arc": arc, "origins": origins})
 
+    (out_dir / "motion.json").write_text(json.dumps(flights, indent=2) + "\n", encoding="utf-8")
     (out_dir / "meta.json").write_text(json.dumps(sig_meta, indent=2) + "\n", encoding="utf-8")
     hold_bytes = sum((out_dir / f"{k}.webp").stat().st_size for k in hold_rgba)
     idle_bytes = sum((out_dir / f"{sk}.webp").stat().st_size for sk in sig_meta if "_i" in sk)
@@ -430,12 +433,7 @@ def bake_character_signature_cels(
         f"{3 * SIG_CEL_COUNT} mini-cels ({cel_bytes / 1024:.1f} KB) = {tot_bytes / 1024:.1f} KB raw"
     )
 
-    # 4. Bake 100% unsplit full-width (`360 x 174`) hold+idle strip (`holds_b64`) + 12 2-koma cel strip (`id_strips.json`)
-    #    for root-<svg> CSS `background-image` rendering (ZERO vertical seam, ZERO <image> tags, Discourse `clean_svg!` safe!).
-    old_vec_p = out_dir / "vec_cels.json"
-    if old_vec_p.exists():
-        old_vec_p.unlink()
-
+    # 4. The identity card uses unsplit CSS background strips, with no <image> elements.
     id_holds: dict[int, tuple[float, float, float]] = spec["id_holds"]  # type: ignore[assignment]
     t_id_holds: dict[int, tuple[float, float, float]] = {}
     for k in (1, 2, 3):
@@ -451,12 +449,15 @@ def bake_character_signature_cels(
         t_id_holds,
         cel_dir,
         cels_meta,
+        tones=tones,
+        act_x0=spec["id_hold_x0s"],  # type: ignore[arg-type]
         idles_meta=idles_meta,
         idles_dir=idles_dir,
         cels_2x_cache=cels_2x_cache,
         idles_2x_cache=idles_2x_cache,
+        head_pivots=pivots,
+        face_y=spec["id_face_y"],  # type: ignore[arg-type]
         id_cel_picks=spec.get("id_cel_picks"),  # type: ignore[arg-type]
-        id_hold_x0s=spec.get("id_hold_x0s"),  # type: ignore[arg-type]
     )
     strips_json_p = out_dir / "id_strips.json"
     strips_json_p.write_text(json.dumps(id_strips, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -467,66 +468,6 @@ def bake_character_signature_cels(
         f"{3 * ID_CEL_COUNT} 2-koma cels "
         f"(animated b64 payload = {anim_b64_sum / 1024:.1f} KiB)"
     )
-
-
-def _warp_id_full_pm(
-    src_rgba: np.ndarray,
-    bx: float,
-    by: float,
-    sc_b: float,
-    M: float,
-    tx: float,
-    ty: float,
-    sub_x0: float,
-    sub_w: float,
-    ret: float,
-    clip_left_of_divider: bool = False,
-    out_w: int | None = None,
-) -> np.ndarray:
-    """Warp premultiplied RGBA from master RGBA into `[sub_x0..sub_x0+sub_w] x [0..174]` as float32 premultiplied RGBA."""
-    W = out_w if out_w is not None else round(sub_w * ret)
-    H = round(ID_SVG_H * ret)
-    floor_px = round(ID_FLOOR_Y * ret)
-    arr = src_rgba.astype(np.float32)
-    a = arr[:, :, 3:4] / 255.0
-    pm = np.concatenate([arr[:, :, :3] * a, arr[:, :, 3:4]], axis=2)
-
-    tot_sc = M * sc_b * ret
-    tx_o = (M * bx + tx - sub_x0) * ret
-    ty_o = (M * by + ty) * ret
-    mat = np.array([[tot_sc, 0.0, tx_o], [0.0, tot_sc, ty_o]], dtype=np.float32)
-    interp = cv2.INTER_AREA if tot_sc < 1.0 else cv2.INTER_LANCZOS4
-    warped = cv2.warpAffine(
-        pm, mat, (W, H), flags=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=(0.0, 0.0, 0.0, 0.0)
-    )
-    warped[floor_px:, :, :] = 0.0
-
-    if clip_left_of_divider:
-        # Cleanly mask out any pixel left of the #B166FF diagonal divider (`x = 304 -> 274` for `y = 36..168`)
-        # so root-<svg> CSS background never peeks under the left card's top/left edge!
-        ys_px = np.arange(H, dtype=np.float32)[:, None] / ret
-        xs_px = sub_x0 + np.arange(W, dtype=np.float32)[None, :] / ret
-        div_x = np.where(
-            ys_px < 36.0,
-            ID_DIV_TOP_X,
-            ID_DIV_TOP_X - (ID_DIV_TOP_X - ID_DIV_BOT_X) * (ys_px - 36.0) / 132.0,
-        )
-        warped[xs_px < div_x] = 0.0
-
-    return warped
-
-
-def _pm_to_rgba_uint8(warped: np.ndarray) -> np.ndarray:
-    """Unpremultiply float32 premultiplied RGBA and quantize to 8-bit RGBA with clean transparent pixels."""
-    wa = warped[:, :, 3:4] / 255.0
-    rgb = np.where(wa > 1e-3, warped[:, :, :3] / np.maximum(wa, 1e-3), 0.0)
-    rgba = np.concatenate(
-        [np.clip(np.round(rgb), 0, 255), np.clip(np.round(warped[:, :, 3:4]), 0, 255)],
-        axis=2,
-    ).astype(np.uint8)
-    rgba[rgba[:, :, 3] < 4] = 0
-    rgba[rgba[:, :, 3] == 0, :3] = 0
-    return rgba
 
 
 def _warp_id_sub_tile(
@@ -540,27 +481,31 @@ def _warp_id_sub_tile(
     sub_x0: float,
     sub_w: float,
     ret: float,
-    clip_left_of_divider: bool = False,
 ) -> Image.Image:
-    """Premultiplied INTER_AREA/LANCZOS4 downsample directly from master RGBA into `[sub_x0..sub_x0+sub_w] x [0..174]`."""
-    warped = _warp_id_full_pm(
-        src_rgba,
-        bx,
-        by,
-        sc_b,
-        M,
-        tx,
-        ty,
-        sub_x0,
-        sub_w,
-        ret,
-        clip_left_of_divider=clip_left_of_divider,
-    )
-    return Image.fromarray(_pm_to_rgba_uint8(warped), "RGBA")
+    """Sample the visible source window with a premultiplied Lanczos filter."""
+    # Keep fractional source coordinates so alternating masters and tightly cropped
+    # idle frames share a pixel grid. crop() pads the part outside the drawing.
+    scale = M * sc_b
+    left = (sub_x0 - tx - M * bx) / scale
+    top = (-ty - M * by) / scale
+    right, bottom = left + sub_w / scale, top + ID_SVG_H / scale
+    x0, y0 = math.floor(left), math.floor(top)
+    src = Image.fromarray(src_rgba).crop((x0, y0, math.ceil(right), math.ceil(bottom)))
+    box = (left - x0, top - y0, right - x0, bottom - y0)
+    size = round(sub_w * ret), round(ID_SVG_H * ret)
+    tile = src.convert("RGBa").resize(size, Image.Resampling.LANCZOS, box).convert("RGBA")
+    floor = round(ID_FLOOR_Y * tile.height / ID_SVG_H)
+    tile.paste((0, 0, 0, 0), (0, floor, tile.width, tile.height))
+    # Discard the near-transparent and near-opaque ripples around hard outlines.
+    # Retain the antialiased edge and spend the alpha budget on fine strands.
+    rgba = np.array(tile)
+    rgba[rgba[:, :, 3] <= 10] = 0
+    rgba[rgba[:, :, 3] >= 245, 3] = 255
+    return Image.fromarray(rgba)
 
 
 def _face_spotlight_sharpen(pil_im: Image.Image, face_amount: float = 0.26, body_amount: float = 0.0) -> Image.Image:
-    """Crisp flat-cel facial facets (eyes, hairpin, collar) after INTER_AREA downsample without outer halo or hair DCT bloat."""
+    """Crisp flat-cel facial facets (eyes, hairpin, collar) after downsampling without outer halo or hair DCT bloat."""
     if face_amount <= 0.0 and body_amount <= 0.0:
         return pil_im
     arr = np.array(pil_im).astype(np.float32)
@@ -634,22 +579,25 @@ def _bake_identity_webp_strips(
     t_id_holds: dict[int, tuple[float, float, float]],
     cel_dir: Path,
     cels_meta: dict[str, list[int]],
+    head_pivots: dict[tuple[int, int], tuple[float, float]],
+    face_y: Sequence[Sequence[float]],
+    tones: dict[int, np.ndarray],
+    act_x0: dict[int, float],
     idles_meta: dict[str, object] | None = None,
     idles_dir: Path | None = None,
     cels_2x_cache: Path | None = None,
     idles_2x_cache: Path | None = None,
     id_cel_picks: dict[int, Sequence[int]] | None = None,
-    id_hold_x0s: dict[int, float] | None = None,
 ) -> dict[str, object]:
-    """Bake 100% unsplit (`340 x 174`) full-card roaming hold+idle strip (`holds_b64`, zero seam!) + 12 crisp 0.89x roaming cels."""
+    """Bake unsplit hold, idle and head-registered roaming strips for the identity card."""
     raw_spec = (idles_meta or {}).get("id_unsplit_spec")
     m_spec = raw_spec if isinstance(raw_spec, dict) else {
-        "ret_hold": 1.15,
-        "hold_q": 68,
-        "hold_alpha_q": 80,
-        "ret_cel": 0.89,
-        "cel_q": 54,
-        "cel_alpha_q": 70,
+        "ret_hold": 1.38,
+        "hold_q": 76,
+        "hold_alpha_q": 88,
+        "ret_cel": 0.72,
+        "cel_q": 46,
+        "cel_alpha_q": 65,
         "frames": [],
         "sequences": {"1": [["p1", 1]], "2": [["p2", 1]], "3": [["p3", 1]]},
     }
@@ -660,26 +608,24 @@ def _bake_identity_webp_strips(
     cel_q_u = int(m_spec["cel_q"])
     cel_aq_u = int(m_spec["cel_alpha_q"])
     ret_static = ID_RET_STATIC
-    ret_crys = 1.15
-    pad_h = 3
+    ret_crys = ret_hold
+    pad_h = 4
     pad_c = 2
-    act_x0 = {1: 306.0, 2: 0.0, 3: 130.0}
-    if id_hold_x0s:
-        for k_a, v_x in id_hold_x0s.items():
-            act_x0[int(k_a)] = float(np.clip(v_x, 0.0, ID_SVG_W - ID_HOLD_W))
 
     id_head: dict[int, tuple[float, float, float, float]] = {}
+    hold_heads: dict[str, list[float]] = {}
     for k, hk in ((1, "s1"), (2, "s2_body"), (3, "s3")):
         cx_b, cy_b, _ = _head_center_and_top(hold_rgba[hk][1], b_tx[k], b_ty, b_sc)
         mk, txk, tyk = t_id_holds[k]
         id_head[k] = (cx_b, mk * cx_b + txk, cy_b, mk * cy_b + tyk)
+        hold_heads[str(k)] = [round(id_head[k][1], 1), round(id_head[k][3], 1)]
 
     p1 = hold_rgba["s1"][1]
     p2 = hold_rgba["s2_body"][1]
     p2c = hold_rgba["s2_crystal"][1]
     p3 = hold_rgba["s3"][1]
 
-    # 1. Build 100% unsplit (`ID_HOLD_W = 340.0`) full-card roaming hold+idle tiles (ZERO divider clip, ZERO vertical seam!)
+    # Keep each master and its idle on the same full-height canvas.
     hold_tiles: list[Image.Image] = []
     hold_rows: dict[str, int] = {}
     hold_row_x0s: dict[str, float] = {"0": act_x0[1]}
@@ -687,8 +633,8 @@ def _bake_identity_webp_strips(
         hx0_k = act_x0[k]
         hold_tiles.append(
             _face_spotlight_sharpen(
-                _warp_id_sub_tile(src_m, b_tx[k], b_ty, b_sc, *t_id_holds[k], hx0_k, ID_HOLD_W, ret_hold, clip_left_of_divider=False),
-                face_amount=0.14,
+                _warp_id_sub_tile(src_m, b_tx[k], b_ty, b_sc, *t_id_holds[k], hx0_k, ID_HOLD_W, ret_hold),
+                face_amount=.42, body_amount=.12,
             )
         )
         r_idx = len(hold_tiles)
@@ -707,9 +653,9 @@ def _bake_identity_webp_strips(
             hold_tiles.append(
                 _face_spotlight_sharpen(
                     _warp_id_sub_tile(
-                        rgba_i, bx_f, by_f, sc_i, *t_id_holds[k_act], hx0_k, ID_HOLD_W, ret_hold, clip_left_of_divider=False
+                        rgba_i, bx_f, by_f, sc_i, *t_id_holds[k_act], hx0_k, ID_HOLD_W, ret_hold
                     ),
-                    face_amount=0.14,
+                    face_amount=.42, body_amount=.12,
                 )
             )
             r_idx = len(hold_tiles)
@@ -729,120 +675,54 @@ def _bake_identity_webp_strips(
                 cleaned.append([fk if fk in hold_rows else base_key, w])
         act_seqs[str(k)] = cleaned or [[base_key, 1]]
 
-    crys_tile = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *t_id_holds[2], ID_CRYS_X0, ID_CRYS_W, ret_crys)
+    # Float both stars over the roof, with headroom for the full bob in Act II.
+    scale, tx, ty = t_id_holds[2]
+    crystal = (scale, tx, ty - 20.0)
+    crys_tile = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *crystal, ID_CRYS_X0, ID_CRYS_W, ret_crys)
     static_hold_tiles = [
-        _warp_id_sub_tile(p1, b_tx[1], b_ty, b_sc, *t_id_holds[1], act_x0[1], ID_HOLD_W, ret_static, clip_left_of_divider=False),
-        _warp_id_sub_tile(p2, b_tx[2], b_ty, b_sc, *t_id_holds[2], act_x0[2], ID_HOLD_W, ret_static, clip_left_of_divider=False),
-        _warp_id_sub_tile(p3, b_tx[3], b_ty, b_sc, *t_id_holds[3], act_x0[3], ID_HOLD_W, ret_static, clip_left_of_divider=False),
+        _warp_id_sub_tile(p1, b_tx[1], b_ty, b_sc, *t_id_holds[1], act_x0[1], ID_HOLD_W, ret_static),
+        _warp_id_sub_tile(p2, b_tx[2], b_ty, b_sc, *t_id_holds[2], act_x0[2], ID_HOLD_W, ret_static),
+        _warp_id_sub_tile(p3, b_tx[3], b_ty, b_sc, *t_id_holds[3], act_x0[3], ID_HOLD_W, ret_static),
     ]
     p2_full_im = static_hold_tiles[1].copy()
-    crys_full_hold = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *t_id_holds[2], act_x0[2], ID_HOLD_W, ret_static)
+    crys_full_hold = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *crystal, act_x0[2], ID_HOLD_W, ret_static)
     p2_full_im.alpha_composite(crys_full_hold)
     static_hold_ims = [static_hold_tiles[0], p2_full_im, static_hold_tiles[2]]
 
-    ker = (1.0, 2.0, 3.0, 2.0, 1.0)
     cel_tiles: list[Image.Image] = []
-    cel_row_x0s: dict[str, float] = {"0": act_x0[1]}
-    for v_idx, k0, k1 in ((1, 1, 2), (2, 2, 3), (3, 3, 1)):
-        m0, tx0, ty0 = t_id_holds[k0]
-        m1, tx1, ty1 = t_id_holds[k1]
-        hx0, hs0, hy0, hys0 = id_head[k0]
-        hx1, hs1, hy1, hys1 = id_head[k1]
-
-        cels_rgba: list[np.ndarray] = []
-        cels_box: list[tuple[float, float, float]] = []
-        cels_xspan_raw: list[tuple[float, float]] = []
-        raw_cxs: list[float] = []
-        raw_cys: list[float] = []
-        raw_tops: list[float] = []
-        n_v = len(sorted(cel_dir.glob(f"v{v_idx}_*.webp")))
-        for i in range(n_v):
-            vk = f"v{v_idx}_{i:02d}"
-            p2x_c = (cels_2x_cache / f"{vk}.png") if cels_2x_cache is not None else None
-            rgba, bx_f, by_f, sc_i = _load_frame_preferring_2x_png(cel_dir / f"{vk}.webp", cels_meta[vk], p2x_c)
-            cx_i, cy_i, top_i = _head_center_and_top(rgba, bx_f, by_f, sc_i)
-            ys_nz, xs_nz = np.where(rgba[:, :, 3] > 8)
-            if len(xs_nz) > 0:
-                x_lo_b = bx_f + float(xs_nz.min()) * sc_i
-                x_hi_b = bx_f + float(xs_nz.max() + 1) * sc_i
-            else:
-                x_lo_b, x_hi_b = cx_i - 80.0, cx_i + 80.0
-            cels_rgba.append(rgba)
-            cels_box.append((bx_f, by_f, sc_i))
-            cels_xspan_raw.append((x_lo_b, x_hi_b))
-            raw_cxs.append(cx_i)
-            raw_cys.append(cy_i)
-            raw_tops.append(top_i)
-
-        pad_cx = [hx0, hx0] + raw_cxs + [hx1, hx1]
-        sm_cxs = [sum(pad_cx[i + j] * ker[j] for j in range(5)) / 9.0 for i in range(n_v)]
-        pad_cy = [hy0, hy0] + raw_cys + [hy1, hy1]
-        sm_cys = [sum(pad_cy[i + j] * ker[j] for j in range(5)) / 9.0 for i in range(n_v)]
-
-        ms: list[float] = []
-        txs: list[float] = []
-        req_tys: list[float] = []
-        min_tys: list[float] = []
-        for i in range(n_v):
-            u = (i + 1) / float(n_v + 1)
-            su = u * u * (3.0 - 2.0 * u)
-            # In v3 (26-cel 3->1 leap), airborne flight completes by i~15 (`u~0.62`) while i=16..25 settle on Far-Right P1!
-            ux = min(1.0, u / 0.64) if (v_idx == 3 and n_v >= 24) else u
-            sux = ux * ux * (3.0 - 2.0 * ux)
-            mi = m0 + (m1 - m0) * su
-            tx_track = (hs0 + (hs1 - hs0) * sux) - mi * sm_cxs[i]
-            ty_track = 0.20 * (ty0 + (ty1 - ty0) * su) + 0.80 * ((hys0 + (hys1 - hys0) * su) - mi * sm_cys[i])
-            w0, w1 = (1.0 - ux) ** 4, ux ** 4
-            txi = w0 * tx0 + w1 * tx1 + (1.0 - w0 - w1) * tx_track
-            tyi_raw = w0 * ty0 + w1 * ty1 + (1.0 - w0 - w1) * ty_track
-            min_ty = 3.5 - mi * raw_tops[i]
-            ms.append(mi)
-            txs.append(txi)
-            min_tys.append(min_ty)
-            req_tys.append(max(tyi_raw, min_ty))
-
-        pad_ty = [ty0, ty0] + req_tys + [ty1, ty1]
-        sm_tys = [
-            max(min_tys[i], sum(pad_ty[i + j] * ker[j] for j in range(5)) / 9.0)
-            for i in range(n_v)
-        ]
-
-        chosen_indices = (
-            [int(x) for x in id_cel_picks[v_idx]]
-            if (id_cel_picks and v_idx in id_cel_picks and len(id_cel_picks[v_idx]) == ID_CEL_COUNT and max(id_cel_picks[v_idx]) < n_v)
-            else _sample_interior_cel_indices(n_v, ID_CEL_COUNT)
-        )
-        for src_idx in chosen_indices:
-            bx_i, by_i, sc_i = cels_box[src_idx]
-            x_lo_b, x_hi_b = cels_xspan_raw[src_idx]
-            x_mid_card = 0.5 * ((ms[src_idx] * x_lo_b + txs[src_idx]) + (ms[src_idx] * x_hi_b + txs[src_idx]))
-            cx0_i = float(np.clip(round(x_mid_card - 0.5 * ID_CEL_W), 0.0, ID_SVG_W - ID_CEL_W))
-            cel_tiles.append(
-                _face_spotlight_sharpen(
-                    _warp_id_sub_tile(
-                        cels_rgba[src_idx],
-                        bx_i,
-                        by_i,
-                        sc_i,
-                        ms[src_idx],
-                        txs[src_idx],
-                        sm_tys[src_idx],
-                        cx0_i,
-                        ID_CEL_W,
-                        ret_cel,
-                        clip_left_of_divider=False,
-                    ),
-                    face_amount=0.26,
-                )
+    cel_row_x0s = {"0": round(id_head[1][1] - ID_CEL_PIVOT, 2)}
+    motion_heads: dict[str, list[list[float]]] = {}
+    for act, nxt in ((1, 2), (2, 3), (3, 1)):
+        m0, m1 = t_id_holds[act][0], t_id_holds[nxt][0]
+        x0, x1 = id_head[act][1], id_head[nxt][1]
+        n_v = len(list(cel_dir.glob(f"v{act}_*.webp")))
+        picks = (id_cel_picks or {}).get(act) or _sample_interior_cel_indices(n_v, ID_CEL_COUNT)
+        motion_heads[str(act)] = []
+        for j, src_idx in enumerate(picks):
+            vk = f"v{act}_{src_idx:02d}"
+            cache = cels_2x_cache / f"{vk}.png" if cels_2x_cache else None
+            rgba, bx, by, sc = _load_frame_preferring_2x_png(cel_dir / f"{vk}.webp", cels_meta[vk], cache)
+            cx, cy, top = _head_center_and_top(rgba, bx, by, sc)
+            cx, cy = head_pivots.get((act, src_idx), (cx, cy))
+            u = (j + .5) / len(picks)
+            progress = u * u * (3 - 2 * u)
+            _match_cel_tone(rgba, (1 - progress) * tones[act] + progress * tones[nxt])
+            scale = m0 + (m1 - m0) * progress
+            x = x0 + (x1 - x0) * progress
+            y = max(face_y[act - 1][j], 3.5 + scale * (cy - top))
+            tile = _warp_id_sub_tile(
+                rgba, bx, by, sc, scale, ID_CEL_PIVOT - scale * cx, y - scale * cy, 0, ID_CEL_W, ret_cel,
             )
-            cel_row_x0s[str(len(cel_tiles))] = cx0_i
+            cel_tiles.append(_face_spotlight_sharpen(tile, face_amount=.26))
+            motion_heads[str(act)].append([round(x, 1), round(y, 1)])
+            cel_row_x0s[str(len(cel_tiles))] = round(x - ID_CEL_PIVOT, 2)
 
     with tempfile.TemporaryDirectory() as td_s:
         td = Path(td_s)
         holds_b64, th_h, sh_h = _encode_1col_webp_strip(
             hold_tiles, pad_h, q=hold_q_u, alpha_q=hold_aq_u, td=td, name="holds", include_blank0=True
         )
-        crys_b64, th_cr, sh_cr = _encode_1col_webp_strip([crys_tile], pad_h, q=76, alpha_q=84, td=td, name="crys")
+        crys_b64, th_cr, sh_cr = _encode_1col_webp_strip([crys_tile], pad_h, q=hold_q_u, alpha_q=hold_aq_u, td=td, name="crys")
         cels_b64, th_c, sh_c = _encode_1col_webp_strip(cel_tiles, pad_c, q=cel_q_u, alpha_q=cel_aq_u, td=td, name="cels")
         static_b64s: dict[str, str] = {}
         for idx_s, sim in enumerate(static_hold_ims, start=1):
@@ -854,7 +734,6 @@ def _bake_identity_webp_strips(
         "svg_h": ID_SVG_H,
         "hold_ms": int(m_spec.get("hold_ms", 2600)),
         "trans_ms": int(m_spec.get("trans_ms", 400)),
-        "hold_x0": act_x0[1],
         "hold_row_x0s": hold_row_x0s,
         "static_hold_x0s": {str(k): act_x0[k] for k in (1, 2, 3)},
         "hold_w": ID_HOLD_W,
@@ -872,7 +751,7 @@ def _bake_identity_webp_strips(
         "crys_th": th_cr,
         "crys_sh": sh_cr,
         "crys_b64": crys_b64,
-        "cel_x0": ID_CEL_X0,
+        "cel_pivot": ID_CEL_PIVOT,
         "cel_row_x0s": cel_row_x0s,
         "cel_w": ID_CEL_W,
         "cel_pad": pad_c,
@@ -881,14 +760,16 @@ def _bake_identity_webp_strips(
         "n_cels_per_act": ID_CEL_COUNT,
         "cels_b64": cels_b64,
         "static_holds_b64": static_b64s,
+        "hold_heads": hold_heads,
+        "motion_heads": motion_heads,
     }
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Pre-bake 680x180 Follow-Cam signature mini-cels & <=200KB unsplit identity strips.")
+    ap = argparse.ArgumentParser(description="Pre-bake 680x180 full-card roaming signature mini-cels & <=200KB unsplit identity strips.")
     ap.add_argument("--character", default="01_gemini", choices=tuple(CHAR_SIG_SPECS.keys()))
     ap.add_argument("--hold-retina", type=float, default=1.36)
-    ap.add_argument("--cel-retina", type=float, default=0.88)
+    ap.add_argument("--cel-retina", type=float, default=SIG_CEL_RETINA)
     ap.add_argument("--cels-2x-cache", type=Path, default=None, help="Optional lossless 2080x860 2x PNG cache for cels.")
     ap.add_argument("--idles-2x-cache", type=Path, default=None, help="Optional lossless 2080x860 2x PNG cache for idles.")
     args = ap.parse_args()

@@ -6,9 +6,12 @@
 
 # Optional two-line Plate I domain ribbons.
 ribbons = [
-  "DISTRIBUTED SYSTEMS  //  GRAPHICS",
+  "DISTRIBUTED SYSTEMS  //  COMPILERS",
   "OPEN SOURCE  //  ARCHITECTURE",
 ]
 
 # Character variant ("01_gemini" or "daily")
 character = "01_gemini"
+
+# Embedded character raster quality tier (20..100, default 50: ~50% byte size & <5 MB Camo-safe; 100: raw 2K; 25: compact ~2 MB)
+quality = 50
