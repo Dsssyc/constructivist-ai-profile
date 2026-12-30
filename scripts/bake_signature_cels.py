@@ -31,9 +31,9 @@ STAGE_Y0 = 0.0
 STAGE_W = 680.0
 STAGE_H = 178.5
 
-# The 626x142 identity card spans x=18..556, y=42..136. Each hold row has its own
+# The 548x142 identity card spans x=18..478, y=42..136. Each hold row has its own
 # horizontal berth. The transition strip shares one face pivot for the continuous CSS pan.
-ID_SVG_W = 626.0
+ID_SVG_W = 548.0
 ID_SVG_H = 142.0
 ID_FLOOR_Y = 136.0
 ID_HOLD_W = 320.0
@@ -61,7 +61,7 @@ def _sample_interior_cel_indices(n_total: int, n_pick: int) -> list[int]:
 
 # Per-character signature hold placements:
 # - `sig_holds`: 680x180 daily telemetry signature (card x=14..666, y=18..178.5)
-# - `id_holds`:  626x142 evergreen identity signature (card x=18..556, y=42..136)
+# - `id_holds`:  548x142 evergreen identity signature (card x=18..478, y=42..136)
 CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
     "01_gemini": {
         "banner_hold_tx": {1: 368.0, 2: 24.0, 3: 182.3},
@@ -80,14 +80,14 @@ CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
         # Leave the ear tips and V-sign above the roof. Match the daily card's
         # 1.066x compensation in Act II and keep its floating stars on a separate layer.
         "id_holds": {
-            1: (290.0, -6.5, 0.224),
+            1: (199.0, -6.5, 0.224),
             2: (-14.0, -18.0, 0.2388),
-            3: (118.0, -6.5, 0.224),
+            3: (75.5, -6.5, 0.224),
         },
         "id_hold_x0s": {
-            1: 306.0,  # [306..626] (xp = 100%)
-            2: 0.0,    # [0..320]   (xp = 0%)
-            3: 130.0,  # [130..450] (xp = 42.484%)
+            1: ID_SVG_W - ID_HOLD_W,
+            2: 0.0,
+            3: 88.0,  # Centre the tile on the inner card, not the asymmetric skyline.
         },
         # Sample the drawings by action beats. The last six v3 drawings already hold the perch.
         # Heights are extrema of the face path in signature pixels, timed in fractions of the flight.
@@ -144,6 +144,27 @@ def _head_center_and_top(rgba: np.ndarray, bx: float, by: float, sc: float) -> t
     cx = bx + float((mxs * w).sum() / w_sum) * sc
     cy = by + float((mys * w).sum() / w_sum) * sc
     return cx, cy, top_y
+
+
+def _skin_tone(rgba: np.ndarray) -> np.ndarray:
+    """Measure lit skin on the source drawing, before a small hand shrinks to a few pixels."""
+    r, g, b, a = rgba.transpose(2, 0, 1)
+    red = r.astype(np.int16)
+    skin = (a == 255) & (red >= 235) & (g >= 180) & (b >= 155) & (red - b > 18) & (red - g > 10)
+    return rgba[skin, :3].mean(axis=0) if skin.any() else np.full(3, np.nan)
+
+
+def _match_cel_tone(rgba: np.ndarray, target: np.ndarray) -> None:
+    """Nudge warm opaque midtones towards the holds before premultiplying for either signature."""
+    delta = np.clip(target - _skin_tone(rgba), -14, 14)
+    if not np.isfinite(delta).all():
+        return
+    r, g, b, a = rgba.transpose(2, 0, 1)
+    mask = (a == 255) & (r > 185) & (g > 135) & (b > 110) & (r > b)
+    rgb = rgba[mask, :3].astype(np.float32)
+    # Feather out towards neutral highlights and the darker hair, shadows and outlines.
+    weight = np.clip(np.minimum((rgb[:, 0] - rgb[:, 2] - 5) / 16, (rgb[:, 2] - 110) / 45), 0, 1)
+    rgba[mask, :3] = np.rint(np.clip(rgb + weight[:, None] * delta, 0, 255)).astype(np.uint8)
 
 
 def _warp_crop_encode(
@@ -306,7 +327,9 @@ def bake_character_signature_cels(
     }
 
     hold_head: dict[int, tuple[float, float, float, float]] = {}
+    tones = {}
     for k, hk in ((1, "s1"), (2, "s2_body"), (3, "s3")):
+        tones[k] = _skin_tone(hold_rgba[hk][1])
         cx_b, cy_b, _ = _head_center_and_top(hold_rgba[hk][1], b_tx[k], b_ty, b_sc)
         mk, txk, tyk = t_holds[k]
         hold_head[k] = (cx_b, mk * cx_b + txk, cy_b, mk * cy_b + tyk)
@@ -382,6 +405,7 @@ def bake_character_signature_cels(
                 cx, cy = pivots.get((v_idx, src_idx), (cx, cy))
                 u = (j + .5) / SIG_CEL_COUNT
                 progress = u * u * (3 - 2 * u)
+                _match_cel_tone(rgba, (1 - progress) * tones[v_idx] + progress * tones[nxt])
                 x = x0 + (x1 - x0) * progress
                 (ta, ya), (tb, yb) = next(pair for pair in zip(arc, arc[1:]) if u <= pair[1][0])
                 t = (u - ta) / (tb - ta)
@@ -425,6 +449,8 @@ def bake_character_signature_cels(
         t_id_holds,
         cel_dir,
         cels_meta,
+        tones=tones,
+        act_x0=spec["id_hold_x0s"],  # type: ignore[arg-type]
         idles_meta=idles_meta,
         idles_dir=idles_dir,
         cels_2x_cache=cels_2x_cache,
@@ -432,7 +458,6 @@ def bake_character_signature_cels(
         head_pivots=pivots,
         face_y=spec["id_face_y"],  # type: ignore[arg-type]
         id_cel_picks=spec.get("id_cel_picks"),  # type: ignore[arg-type]
-        id_hold_x0s=spec.get("id_hold_x0s"),  # type: ignore[arg-type]
     )
     strips_json_p = out_dir / "id_strips.json"
     strips_json_p.write_text(json.dumps(id_strips, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -556,12 +581,13 @@ def _bake_identity_webp_strips(
     cels_meta: dict[str, list[int]],
     head_pivots: dict[tuple[int, int], tuple[float, float]],
     face_y: Sequence[Sequence[float]],
+    tones: dict[int, np.ndarray],
+    act_x0: dict[int, float],
     idles_meta: dict[str, object] | None = None,
     idles_dir: Path | None = None,
     cels_2x_cache: Path | None = None,
     idles_2x_cache: Path | None = None,
     id_cel_picks: dict[int, Sequence[int]] | None = None,
-    id_hold_x0s: dict[int, float] | None = None,
 ) -> dict[str, object]:
     """Bake unsplit hold, idle and head-registered roaming strips for the identity card."""
     raw_spec = (idles_meta or {}).get("id_unsplit_spec")
@@ -569,9 +595,9 @@ def _bake_identity_webp_strips(
         "ret_hold": 1.38,
         "hold_q": 76,
         "hold_alpha_q": 88,
-        "ret_cel": 0.89,
-        "cel_q": 54,
-        "cel_alpha_q": 70,
+        "ret_cel": 0.72,
+        "cel_q": 46,
+        "cel_alpha_q": 65,
         "frames": [],
         "sequences": {"1": [["p1", 1]], "2": [["p2", 1]], "3": [["p3", 1]]},
     }
@@ -585,10 +611,6 @@ def _bake_identity_webp_strips(
     ret_crys = ret_hold
     pad_h = 4
     pad_c = 2
-    act_x0 = {1: 306.0, 2: 0.0, 3: 130.0}
-    if id_hold_x0s:
-        for k_a, v_x in id_hold_x0s.items():
-            act_x0[int(k_a)] = float(np.clip(v_x, 0.0, ID_SVG_W - ID_HOLD_W))
 
     id_head: dict[int, tuple[float, float, float, float]] = {}
     hold_heads: dict[str, list[float]] = {}
@@ -655,7 +677,7 @@ def _bake_identity_webp_strips(
 
     # Float both stars over the roof, with headroom for the full bob in Act II.
     scale, tx, ty = t_id_holds[2]
-    crystal = (scale, tx, ty - 17.0)
+    crystal = (scale, tx, ty - 20.0)
     crys_tile = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *crystal, ID_CRYS_X0, ID_CRYS_W, ret_crys)
     static_hold_tiles = [
         _warp_id_sub_tile(p1, b_tx[1], b_ty, b_sc, *t_id_holds[1], act_x0[1], ID_HOLD_W, ret_static),
@@ -684,6 +706,7 @@ def _bake_identity_webp_strips(
             cx, cy = head_pivots.get((act, src_idx), (cx, cy))
             u = (j + .5) / len(picks)
             progress = u * u * (3 - 2 * u)
+            _match_cel_tone(rgba, (1 - progress) * tones[act] + progress * tones[nxt])
             scale = m0 + (m1 - m0) * progress
             x = x0 + (x1 - x0) * progress
             y = max(face_y[act - 1][j], 3.5 + scale * (cy - top))
@@ -711,7 +734,6 @@ def _bake_identity_webp_strips(
         "svg_h": ID_SVG_H,
         "hold_ms": int(m_spec.get("hold_ms", 2600)),
         "trans_ms": int(m_spec.get("trans_ms", 400)),
-        "hold_x0": act_x0[1],
         "hold_row_x0s": hold_row_x0s,
         "static_hold_x0s": {str(k): act_x0[k] for k in (1, 2, 3)},
         "hold_w": ID_HOLD_W,
@@ -729,7 +751,6 @@ def _bake_identity_webp_strips(
         "crys_th": th_cr,
         "crys_sh": sh_cr,
         "crys_b64": crys_b64,
-        "cel_x0": cel_row_x0s["0"],
         "cel_pivot": ID_CEL_PIVOT,
         "cel_row_x0s": cel_row_x0s,
         "cel_w": ID_CEL_W,

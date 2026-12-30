@@ -20,10 +20,10 @@
   <img src="./examples/01_gemini_signature.svg" width="680" alt="01_gemini Dynamic Forum Signature Showcase (Lorem Ipsum)" />
 </p>
 
-**3. 无动态数据免洗漫游身份签名 Lite（`626 × 142`，`<= 200 KB` 零 `<image>` 标签，支持论坛直传）**
+**3. 无动态数据免洗漫游身份签名 Lite（`548 × 142`，`<= 200 KB` 零 `<image>` 标签，支持论坛直传）**
 
 <p align="center">
-  <img src="./examples/01_gemini_signature_lite.svg" width="626" alt="01_gemini Forum Identity Signature Showcase (Lorem Ipsum)" />
+  <img src="./examples/01_gemini_signature_lite.svg" width="548" alt="01_gemini Forum Identity Signature Showcase (Lorem Ipsum)" />
 </p>
 
 > 上方预览使用乱数假文（`lorem-ipsum`）并以 `quality = 25` 生成（完整保留全部帧与纯矢量字形）；实际 Action 默认以 `quality = 50` 输出（约半体积、`< 5 MB` 兼容 GitHub Camo 代理），也可设为 `100` 直出无损 2K 角色图层。
@@ -69,7 +69,7 @@ jobs:
           # quality: 50                                              # 可选：20..100（默认 50，约半体积且 <5 MB 过 Camo；100 为原始 2K；25 为约 2 MB 轻量档）
           # signature_output: dist/signature.svg,dist/signature.png  # 可选：680x180 论坛三幕全卡漫游动态数据 SVG 签名与静态快照
           # signature_dark_output: dist/signature-dark.svg          # 可选：固定暗色版动态 SVG 签名
-          # identity_signature_output: dist/signature-lite.svg      # 可选：<=200 KB 无动态数据 2.5D 三幕破框身份签名 SVG（626x142，零 <image> 标签，兼容论坛上传清洗）
+          # identity_signature_output: dist/signature-lite.svg      # 可选：<=200 KB 无动态数据 2.5D 三幕破框身份签名 SVG（548x142，零 <image> 标签，兼容论坛上传清洗）
           # identity_signature_dark_output: dist/signature-lite-dark.svg
 
       - name: Publish SVG to parentless output branch

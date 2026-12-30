@@ -244,8 +244,8 @@
     "ret_hold": 1.38,
     "hold_q": 76,
     "hold_alpha_q": 88,
-    "ret_cel": 0.7,
-    "cel_q": 45,
+    "ret_cel": 0.72,
+    "cel_q": 46,
     "cel_alpha_q": 65,
     "frames": [
       "p1_i1",

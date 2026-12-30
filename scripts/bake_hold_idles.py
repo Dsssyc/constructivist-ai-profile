@@ -51,7 +51,7 @@ CHAR_IDLE_CHOREO: dict[str, dict[str, object]] = {
                 ["p3_i0", 220], ["p3", 160],
             ],
         },
-        # The 626 x 142 identity signature keeps two 1,300 ms breeze cycles per hold.
+        # The 548 x 142 identity signature keeps two 1,300 ms breeze cycles per hold.
         # Share the middle rest and leave the master visible at both ends of the flight.
         "id_unsplit_spec": {
             "hold_ms": 2600,
@@ -59,8 +59,8 @@ CHAR_IDLE_CHOREO: dict[str, dict[str, object]] = {
             "ret_hold": 1.38,
             "hold_q": 76,
             "hold_alpha_q": 88,
-            "ret_cel": 0.70,
-            "cel_q": 45,
+            "ret_cel": 0.72,
+            "cel_q": 46,
             "cel_alpha_q": 65,
             "frames": ["p1_i1", "p2_i2", "p3_i2"],
             "sequences": {

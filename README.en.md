@@ -20,10 +20,10 @@ Adapted from the AI-personification character designs by [ZipZipPipe (`lmy414/ai
   <img src="./examples/01_gemini_signature.svg" width="680" alt="01_gemini Dynamic Forum Signature Showcase (Lorem Ipsum)" />
 </p>
 
-**3. Evergreen Direct-Upload Identity Signature Lite (`626 × 142`, `<= 200 KB`, zero `<image>` tags, Discourse sanitizer safe)**
+**3. Evergreen Direct-Upload Identity Signature Lite (`548 × 142`, `<= 200 KB`, zero `<image>` tags, Discourse sanitizer safe)**
 
 <p align="center">
-  <img src="./examples/01_gemini_signature_lite.svg" width="626" alt="01_gemini Forum Identity Signature Showcase (Lorem Ipsum)" />
+  <img src="./examples/01_gemini_signature_lite.svg" width="548" alt="01_gemini Forum Identity Signature Showcase (Lorem Ipsum)" />
 </p>
 
 > Shown above with synthetic `lorem-ipsum` telemetry at `quality = 25` (all animation frames and pure vector typography preserved); the GitHub Action defaults to `quality = 50` (~50% byte size, `< 5 MB` GitHub Camo safe), or `quality = 100` for raw 2K character layers.
@@ -69,7 +69,7 @@ jobs:
           # quality: 50                                              # Optional: 20..100 (default 50, ~50% size & <5 MB Camo-safe; 100 = raw 2K; 25 = compact ~2 MB)
           # signature_output: dist/signature.svg,dist/signature.png  # Optional: 680x180 3-act roaming telemetry signature SVG (auto light/dark) & static snapshot
           # signature_dark_output: dist/signature-dark.svg          # Optional: always-dark animated signature SVG
-          # identity_signature_output: dist/signature-lite.svg      # Optional: <=200 KB (626x142, zero <image> tags) evergreen 2.5D 3-act animated identity signature
+          # identity_signature_output: dist/signature-lite.svg      # Optional: <=200 KB (548x142, zero <image> tags) evergreen 2.5D 3-act animated identity signature
           # identity_signature_dark_output: dist/signature-lite-dark.svg
 
       - name: Publish SVG to parentless output branch
