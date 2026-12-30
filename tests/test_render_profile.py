@@ -32,10 +32,15 @@ SIX_GLYPH_MARK = (
 def identity_cases():
     import build_readme_examples as bre
 
+    verbose_prose = (
+        "Open source developer, designer and technical writer",
+        "I build tools for the web and write about them on my blog",
+    )
     for owner, mark in ((bre.LOREM_OWNER, None), ("ada-lovelace", None),
                         ("abcdefghijklmnopqrstuvwxyz0123456789xyz", None), ("custom", SIX_GLYPH_MARK)):
         for ribbons in (bre.LOREM_RIBBONS, None):
             yield owner, rp.ProfileConfig(ribbons=ribbons, wordmark_svg_content=mark)
+    yield "ada-lovelace", rp.ProfileConfig(ribbons=verbose_prose)
 
 
 def sample_stats(owner: str = "ada-lovelace") -> dict:
@@ -748,6 +753,7 @@ class RenderProfileTests(unittest.TestCase):
                             time.sleep(.05)
                     finally:
                         proc.terminate()
+                        proc.wait(timeout=5)
                 boot_skew, frames, peaks, inside = json.loads(result[1])
                 self.assertEqual(boot_skew, 0)
                 self.assertTrue(inside, "landing pulse leaves the canvas")

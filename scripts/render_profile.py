@@ -2596,6 +2596,26 @@ _InkBox = tuple[float, float, float, float]
 _InkGroup = list[tuple[_InkBox, str]]
 
 
+def _group_phrase_words(words: list[str], limit: int) -> list[str]:
+    """Keep individual words up to `limit`, then group excess prose words into balanced spans."""
+    if len(words) <= limit or limit < 1:
+        return words
+    lengths = [len(w) + 1 for w in words]
+    total = sum(lengths)
+    spans: list[str] = []
+    start = 0
+    acc = 0
+    for idx, ln in enumerate(lengths[:-1], start=1):
+        acc += ln
+        rem_words = len(words) - idx
+        rem_slots = limit - len(spans) - 1
+        if rem_slots > 0 and (rem_words == rem_slots or acc >= total * (len(spans) + 1) / limit):
+            spans.append(" ".join(words[start:idx]))
+            start = idx
+    spans.append(" ".join(words[start:]))
+    return spans
+
+
 def _ribbon_parts(
     ge: GlyphEngine,
     glyph_defs: dict[str, str],
@@ -2609,6 +2629,7 @@ def _ribbon_parts(
     marker_height: float,
     row_width: float = math.inf,
     wing_widths: tuple[float, float] = (math.inf, math.inf),
+    max_words: int = 12,
 ) -> Iterator[tuple[int, _InkGroup]]:
     """Fit each joined line at its reading size. Keep a separate pivot for each slash and word."""
     tracking = .055
@@ -2640,7 +2661,7 @@ def _ribbon_parts(
                 lo, _, hi, _ = bounds[phrase]
                 advance = -lo
                 baseline = cy + .35 * size
-                for word in phrase.split():
+                for word in _group_phrase_words(phrase.split(), max_words):
                     _, (bx, top, _, bottom), step = ge.measure_and_build(word, "bebas", tracking)
                     px = x + (advance + bx) * size_x / 100
                     svg, width = ge.text_use_g(
@@ -4051,7 +4072,7 @@ def _identity_parts(
 
     for side, pieces in _ribbon_parts(
         ge, glyph_defs, ribbons, theme, ink, left=left, row_width=_ID_BAY_WIDTH,
-        centers=_ID_RIBBON_CENTERS, size=15.0, marker_height=13.0,
+        centers=_ID_RIBBON_CENTERS, size=15.0, marker_height=13.0, max_words=3,
     ):
         dock("r", side, pieces)
     return parts
