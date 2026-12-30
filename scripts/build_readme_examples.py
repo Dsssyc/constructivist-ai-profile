@@ -5,7 +5,7 @@ Produces three deterministic, zero-personal-data showcase deliverables per chara
 inside `examples/` using `quality=25`:
   - `examples/<variant_id>_profile.svg`: 1040x430 3-plate cyclic banner (~1.9 MiB vs ~8.9 MiB at quality=100).
   - `examples/<variant_id>_signature.svg`: 680x180 3-act roaming telemetry forum signature (~350 KiB).
-  - `examples/<variant_id>_signature_lite.svg`: 626x174 (<=200 KB) pure-CSS/vector roaming identity signature.
+  - `examples/<variant_id>_signature_lite.svg`: 626x142 (<=200 KB) pure-CSS/vector roaming identity signature.
 """
 from __future__ import annotations
 

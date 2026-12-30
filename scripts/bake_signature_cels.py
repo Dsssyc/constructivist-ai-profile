@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -30,22 +31,16 @@ STAGE_Y0 = 0.0
 STAGE_W = 680.0
 STAGE_H = 178.5
 
-# 626x174 full-card playground 2.5D pop-out sub-viewports for Discourse-upload-safe CSS-background strips (`id_strips.json`):
-# Unified wide card is x=18..556 (width 538), y=36..168 (height 132), with 18px left sky, 36px top sky, and 70px right sky
-# so the catgirl roams across Right (Act I) -> Far-Left (Act II) -> Mid-Right (Act III) with uncut 2.5D pop-out on all 3 sides!
+# The 626x142 identity card spans x=18..556, y=42..136. Each hold row has its own
+# horizontal berth. The transition strip shares one face pivot for the continuous CSS pan.
 ID_SVG_W = 626.0
-ID_SVG_H = 174.0
-ID_FLOOR_Y = 168.0
-ID_DIV_TOP_X = 304.0
-ID_DIV_BOT_X = 274.0
-ID_HOLD_X0 = 306.0
-ID_HOLD_W = 320.0   # Per-row x0 roams freely across [0 .. 306] (width 320) via CSS background-position-x!
-# Register every roaming drawing at the same local head pivot. The wide transparent
-# margins fit both the leading hand and trailing hair when background-position-x pans.
-ID_CEL_PIVOT = 244.0
-ID_CEL_W = 464.0
-ID_CRYS_X0 = 254.0
-ID_CRYS_W = 66.0    # Act II full-scale (0.258) left-perch floating twin crystal window x = 254..320
+ID_SVG_H = 142.0
+ID_FLOOR_Y = 136.0
+ID_HOLD_W = 320.0
+ID_CEL_PIVOT = 200.0
+ID_CEL_W = 400.0
+ID_CRYS_X0 = 232.0
+ID_CRYS_W = 68.0
 
 # Mini-cel counts (SIG_CEL_COUNT spans full transition; ID_CEL_COUNT samples pure interior mid-action poses)
 SIG_CEL_COUNT = 12
@@ -65,8 +60,8 @@ def _sample_interior_cel_indices(n_total: int, n_pick: int) -> list[int]:
     return [round((j + 1) * (n_total - 1) / float(n_pick + 1)) for j in range(n_pick)]
 
 # Per-character signature hold placements:
-# - `sig_holds`: 680x180 daily telemetry signature (card x=1.5..672, y=18..178.5)
-# - `id_holds`:  626x174 compact-card evergreen identity signature (card x=4..502, y=36..168, divider x=304..274)
+# - `sig_holds`: 680x180 daily telemetry signature (card x=14..666, y=18..178.5)
+# - `id_holds`:  626x142 evergreen identity signature (card x=18..556, y=42..136)
 CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
     "01_gemini": {
         "banner_hold_tx": {1: 368.0, 2: 24.0, 3: 182.3},
@@ -75,17 +70,19 @@ CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
         # Full-card three-station 2.5D pop-out holds (`source_px * scale + (tx, ty)`):
         # Act I right bay (x_min >= 426, tail breaks x > 666, ears/ahoge break y < 18);
         # Act II left bay (tail breaks x < 14, body + twin crystal stay x_max <= 300) with 1.066x head-size
-        # compensation (0.2516 / 0.236 = 1.0661, matching id_holds 0.258 vs 0.242);
+        # compensation for the smaller head in the pouncing pose;
         # Act III dead-center V-sign spotlight (corridor x in [192, 488] for y >= 22, V-sign breaks y < 18).
         "sig_holds": {
             1: (386.9, -9.3, 0.236),
             2: (-26.8, -21.0, 0.2516),
             3: (159.58, -8.8, 0.236),
         },
+        # Leave the ear tips and V-sign above the roof. Match the daily card's
+        # 1.066x compensation in Act II and keep its floating stars on a separate layer.
         "id_holds": {
-            1: (266.0, -4.0, 0.242),   # Far-Right perch (x=312..625): hair breaks 69px past right border x=556; unified nameplate on Left!
-            2: (-18.0, -16.5, 0.258),  # Far-Left perch (x=0.3..276, matched 1:1 head/eye scale!): hair breaks 18px past x=18; unified nameplate on Right!
-            3: (105.5, -4.0, 0.242),   # Dead-Center spotlight perch (x=140..441): V-sign pops 27px above y=36, cleaving Dsss | Λc & ribbons Left/Right!
+            1: (290.0, -6.5, 0.224),
+            2: (-14.0, -18.0, 0.2388),
+            3: (118.0, -6.5, 0.224),
         },
         "id_hold_x0s": {
             1: 306.0,  # [306..626] (xp = 100%)
@@ -106,7 +103,7 @@ CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
         },
         # In a back view the skin mask follows the outstretched hand. Use the head pivot (banner px).
         "head_pivots": {(2, 5): (430, 154), (3, 8): (648, 146), (3, 10): (587, 115)},
-        "id_face_y": ((106, 113, 95, 82), (102, 91, 104, 90), (100, 85, 90, 91)),
+        "id_face_y": ((94, 100, 82, 77), (92, 82, 93, 78), (88, 74, 80, 83)),
         "id_cel_picks": {
             1: (3, 6, 12, 16),   # Star-hunt crouch gaze -> airborne cat pounce -> look-up chase -> upward star catch
             2: (2, 5, 11, 17),   # 3/4 spin takeoff -> back-turn spin -> front landing bounce -> V-sign rebound
@@ -448,66 +445,6 @@ def bake_character_signature_cels(
     )
 
 
-def _warp_id_full_pm(
-    src_rgba: np.ndarray,
-    bx: float,
-    by: float,
-    sc_b: float,
-    M: float,
-    tx: float,
-    ty: float,
-    sub_x0: float,
-    sub_w: float,
-    ret: float,
-    clip_left_of_divider: bool = False,
-    out_w: int | None = None,
-) -> np.ndarray:
-    """Warp premultiplied RGBA from master RGBA into `[sub_x0..sub_x0+sub_w] x [0..174]` as float32 premultiplied RGBA."""
-    W = out_w if out_w is not None else round(sub_w * ret)
-    H = round(ID_SVG_H * ret)
-    floor_px = round(ID_FLOOR_Y * ret)
-    arr = src_rgba.astype(np.float32)
-    a = arr[:, :, 3:4] / 255.0
-    pm = np.concatenate([arr[:, :, :3] * a, arr[:, :, 3:4]], axis=2)
-
-    tot_sc = M * sc_b * ret
-    tx_o = (M * bx + tx - sub_x0) * ret
-    ty_o = (M * by + ty) * ret
-    mat = np.array([[tot_sc, 0.0, tx_o], [0.0, tot_sc, ty_o]], dtype=np.float32)
-    interp = cv2.INTER_AREA if tot_sc < 1.0 else cv2.INTER_LANCZOS4
-    warped = cv2.warpAffine(
-        pm, mat, (W, H), flags=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=(0.0, 0.0, 0.0, 0.0)
-    )
-    warped[floor_px:, :, :] = 0.0
-
-    if clip_left_of_divider:
-        # Cleanly mask out any pixel left of the #B166FF diagonal divider (`x = 304 -> 274` for `y = 36..168`)
-        # so root-<svg> CSS background never peeks under the left card's top/left edge!
-        ys_px = np.arange(H, dtype=np.float32)[:, None] / ret
-        xs_px = sub_x0 + np.arange(W, dtype=np.float32)[None, :] / ret
-        div_x = np.where(
-            ys_px < 36.0,
-            ID_DIV_TOP_X,
-            ID_DIV_TOP_X - (ID_DIV_TOP_X - ID_DIV_BOT_X) * (ys_px - 36.0) / 132.0,
-        )
-        warped[xs_px < div_x] = 0.0
-
-    return warped
-
-
-def _pm_to_rgba_uint8(warped: np.ndarray) -> np.ndarray:
-    """Unpremultiply float32 premultiplied RGBA and quantize to 8-bit RGBA with clean transparent pixels."""
-    wa = warped[:, :, 3:4] / 255.0
-    rgb = np.where(wa > 1e-3, warped[:, :, :3] / np.maximum(wa, 1e-3), 0.0)
-    rgba = np.concatenate(
-        [np.clip(np.round(rgb), 0, 255), np.clip(np.round(warped[:, :, 3:4]), 0, 255)],
-        axis=2,
-    ).astype(np.uint8)
-    rgba[rgba[:, :, 3] < 4] = 0
-    rgba[rgba[:, :, 3] == 0, :3] = 0
-    return rgba
-
-
 def _warp_id_sub_tile(
     src_rgba: np.ndarray,
     bx: float,
@@ -519,27 +456,31 @@ def _warp_id_sub_tile(
     sub_x0: float,
     sub_w: float,
     ret: float,
-    clip_left_of_divider: bool = False,
 ) -> Image.Image:
-    """Premultiplied INTER_AREA/LANCZOS4 downsample directly from master RGBA into `[sub_x0..sub_x0+sub_w] x [0..174]`."""
-    warped = _warp_id_full_pm(
-        src_rgba,
-        bx,
-        by,
-        sc_b,
-        M,
-        tx,
-        ty,
-        sub_x0,
-        sub_w,
-        ret,
-        clip_left_of_divider=clip_left_of_divider,
-    )
-    return Image.fromarray(_pm_to_rgba_uint8(warped), "RGBA")
+    """Sample the visible source window with a premultiplied Lanczos filter."""
+    # Keep fractional source coordinates so alternating masters and tightly cropped
+    # idle frames share a pixel grid. crop() pads the part outside the drawing.
+    scale = M * sc_b
+    left = (sub_x0 - tx - M * bx) / scale
+    top = (-ty - M * by) / scale
+    right, bottom = left + sub_w / scale, top + ID_SVG_H / scale
+    x0, y0 = math.floor(left), math.floor(top)
+    src = Image.fromarray(src_rgba).crop((x0, y0, math.ceil(right), math.ceil(bottom)))
+    box = (left - x0, top - y0, right - x0, bottom - y0)
+    size = round(sub_w * ret), round(ID_SVG_H * ret)
+    tile = src.convert("RGBa").resize(size, Image.Resampling.LANCZOS, box).convert("RGBA")
+    floor = round(ID_FLOOR_Y * tile.height / ID_SVG_H)
+    tile.paste((0, 0, 0, 0), (0, floor, tile.width, tile.height))
+    # Discard the near-transparent and near-opaque ripples around hard outlines.
+    # Retain the antialiased edge and spend the alpha budget on fine strands.
+    rgba = np.array(tile)
+    rgba[rgba[:, :, 3] <= 10] = 0
+    rgba[rgba[:, :, 3] >= 245, 3] = 255
+    return Image.fromarray(rgba)
 
 
 def _face_spotlight_sharpen(pil_im: Image.Image, face_amount: float = 0.26, body_amount: float = 0.0) -> Image.Image:
-    """Crisp flat-cel facial facets (eyes, hairpin, collar) after INTER_AREA downsample without outer halo or hair DCT bloat."""
+    """Crisp flat-cel facial facets (eyes, hairpin, collar) after downsampling without outer halo or hair DCT bloat."""
     if face_amount <= 0.0 and body_amount <= 0.0:
         return pil_im
     arr = np.array(pil_im).astype(np.float32)
@@ -625,9 +566,9 @@ def _bake_identity_webp_strips(
     """Bake unsplit hold, idle and head-registered roaming strips for the identity card."""
     raw_spec = (idles_meta or {}).get("id_unsplit_spec")
     m_spec = raw_spec if isinstance(raw_spec, dict) else {
-        "ret_hold": 1.15,
-        "hold_q": 68,
-        "hold_alpha_q": 80,
+        "ret_hold": 1.38,
+        "hold_q": 76,
+        "hold_alpha_q": 88,
         "ret_cel": 0.89,
         "cel_q": 54,
         "cel_alpha_q": 70,
@@ -635,16 +576,14 @@ def _bake_identity_webp_strips(
         "sequences": {"1": [["p1", 1]], "2": [["p2", 1]], "3": [["p3", 1]]},
     }
     ret_hold = float(m_spec["ret_hold"])
-    # Compact Direct-Upload budget: keep the 9-tile hold/idle strip + 12 cels comfortably inside the
-    # <=197.5 KB raw / <=200 KB Nokogiri serialized signature-lite ceiling on every theme/username.
-    hold_q_u = max(36, int(m_spec["hold_q"]) - 5)
+    hold_q_u = int(m_spec["hold_q"])
     hold_aq_u = int(m_spec["hold_alpha_q"])
     ret_cel = float(m_spec["ret_cel"])
-    cel_q_u = max(38, int(m_spec["cel_q"]) - 5)
+    cel_q_u = int(m_spec["cel_q"])
     cel_aq_u = int(m_spec["cel_alpha_q"])
     ret_static = ID_RET_STATIC
-    ret_crys = 1.15
-    pad_h = 3
+    ret_crys = ret_hold
+    pad_h = 4
     pad_c = 2
     act_x0 = {1: 306.0, 2: 0.0, 3: 130.0}
     if id_hold_x0s:
@@ -664,7 +603,7 @@ def _bake_identity_webp_strips(
     p2c = hold_rgba["s2_crystal"][1]
     p3 = hold_rgba["s3"][1]
 
-    # 1. Build 100% unsplit (`ID_HOLD_W = 340.0`) full-card roaming hold+idle tiles (ZERO divider clip, ZERO vertical seam!)
+    # Keep each master and its idle on the same full-height canvas.
     hold_tiles: list[Image.Image] = []
     hold_rows: dict[str, int] = {}
     hold_row_x0s: dict[str, float] = {"0": act_x0[1]}
@@ -672,8 +611,8 @@ def _bake_identity_webp_strips(
         hx0_k = act_x0[k]
         hold_tiles.append(
             _face_spotlight_sharpen(
-                _warp_id_sub_tile(src_m, b_tx[k], b_ty, b_sc, *t_id_holds[k], hx0_k, ID_HOLD_W, ret_hold, clip_left_of_divider=False),
-                face_amount=0.14,
+                _warp_id_sub_tile(src_m, b_tx[k], b_ty, b_sc, *t_id_holds[k], hx0_k, ID_HOLD_W, ret_hold),
+                face_amount=.42, body_amount=.12,
             )
         )
         r_idx = len(hold_tiles)
@@ -692,9 +631,9 @@ def _bake_identity_webp_strips(
             hold_tiles.append(
                 _face_spotlight_sharpen(
                     _warp_id_sub_tile(
-                        rgba_i, bx_f, by_f, sc_i, *t_id_holds[k_act], hx0_k, ID_HOLD_W, ret_hold, clip_left_of_divider=False
+                        rgba_i, bx_f, by_f, sc_i, *t_id_holds[k_act], hx0_k, ID_HOLD_W, ret_hold
                     ),
-                    face_amount=0.14,
+                    face_amount=.42, body_amount=.12,
                 )
             )
             r_idx = len(hold_tiles)
@@ -714,14 +653,17 @@ def _bake_identity_webp_strips(
                 cleaned.append([fk if fk in hold_rows else base_key, w])
         act_seqs[str(k)] = cleaned or [[base_key, 1]]
 
-    crys_tile = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *t_id_holds[2], ID_CRYS_X0, ID_CRYS_W, ret_crys)
+    # Float both stars over the roof, with headroom for the full bob in Act II.
+    scale, tx, ty = t_id_holds[2]
+    crystal = (scale, tx, ty - 17.0)
+    crys_tile = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *crystal, ID_CRYS_X0, ID_CRYS_W, ret_crys)
     static_hold_tiles = [
-        _warp_id_sub_tile(p1, b_tx[1], b_ty, b_sc, *t_id_holds[1], act_x0[1], ID_HOLD_W, ret_static, clip_left_of_divider=False),
-        _warp_id_sub_tile(p2, b_tx[2], b_ty, b_sc, *t_id_holds[2], act_x0[2], ID_HOLD_W, ret_static, clip_left_of_divider=False),
-        _warp_id_sub_tile(p3, b_tx[3], b_ty, b_sc, *t_id_holds[3], act_x0[3], ID_HOLD_W, ret_static, clip_left_of_divider=False),
+        _warp_id_sub_tile(p1, b_tx[1], b_ty, b_sc, *t_id_holds[1], act_x0[1], ID_HOLD_W, ret_static),
+        _warp_id_sub_tile(p2, b_tx[2], b_ty, b_sc, *t_id_holds[2], act_x0[2], ID_HOLD_W, ret_static),
+        _warp_id_sub_tile(p3, b_tx[3], b_ty, b_sc, *t_id_holds[3], act_x0[3], ID_HOLD_W, ret_static),
     ]
     p2_full_im = static_hold_tiles[1].copy()
-    crys_full_hold = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *t_id_holds[2], act_x0[2], ID_HOLD_W, ret_static)
+    crys_full_hold = _warp_id_sub_tile(p2c, b_tx[2], b_ty, b_sc, *crystal, act_x0[2], ID_HOLD_W, ret_static)
     p2_full_im.alpha_composite(crys_full_hold)
     static_hold_ims = [static_hold_tiles[0], p2_full_im, static_hold_tiles[2]]
 
@@ -757,7 +699,7 @@ def _bake_identity_webp_strips(
         holds_b64, th_h, sh_h = _encode_1col_webp_strip(
             hold_tiles, pad_h, q=hold_q_u, alpha_q=hold_aq_u, td=td, name="holds", include_blank0=True
         )
-        crys_b64, th_cr, sh_cr = _encode_1col_webp_strip([crys_tile], pad_h, q=76, alpha_q=84, td=td, name="crys")
+        crys_b64, th_cr, sh_cr = _encode_1col_webp_strip([crys_tile], pad_h, q=hold_q_u, alpha_q=hold_aq_u, td=td, name="crys")
         cels_b64, th_c, sh_c = _encode_1col_webp_strip(cel_tiles, pad_c, q=cel_q_u, alpha_q=cel_aq_u, td=td, name="cels")
         static_b64s: dict[str, str] = {}
         for idx_s, sim in enumerate(static_hold_ims, start=1):

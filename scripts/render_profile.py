@@ -36,6 +36,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -2453,17 +2454,14 @@ def _signature_theme_vars(theme: ThemeSpec) -> tuple[str, str]:
 
 # ==================== 680x180 Full-Card Particles, Capsule Field & Modular Blocks ====================
 
-# Persistent top-bar layout (user units). The wordmark and its ribbon word bricks dock on the Act I
+# Persistent top-bar layout (user units). The wordmark and its ribbon words dock on the Act I
 # left bay, slide one bay right for Act II, and split into the Act III wings (x=24..186 / 494..656).
 # Every wing holds one wordmark half + a >=10 px breathing gap + one ribbon group per row, so the
-# wordmark halves are capped at `_SIG_WM_MAX_HALF` and the brick type scales to fit the tightest group.
+# wordmark halves are capped at `_SIG_WM_MAX_HALF` and the type scales to fit the tightest group.
 _SIG_WM_X0, _SIG_WM_BASE = 26.0, 48.5
 _SIG_WM_MAX_HALF = 56.0
 _SIG_WING_GAP = 10.0
 _SIG_WINGS = ((24.0, 186.0), (494.0, 656.0))
-_SIG_RIB_ROWS, _SIG_RIB_H = (22.5, 37.0), 13.5
-_SIG_RIB_SEAM, _SIG_RIB_BAND = 3.0, 3.0
-_SIG_FS_MAX, _SIG_FS_MIN = 9.6, 6.6
 _SIG_DOCK2 = 280.0
 # Ink flight limits inside `sigPopClip` (0..680 x 0..178.5): the top leaves room for the spark debris
 # that rides each block, so nothing is ever cut by the canvas edge.
@@ -2581,53 +2579,65 @@ def _bounded_shift(
     )
 
 
-def _ribbon_row_groups(ribbons: tuple[str, str]) -> list[tuple[list[str], list[str]]]:
-    """Split each ribbon at `//` (or its word midpoint) into 1..2 compact word bricks per side."""
-    row_groups: list[tuple[list[str], list[str]]] = []
-    for text in ribbons:
-        if "//" in text:
-            ls, rs = text.split("//", 1)
-            ltoks, rtoks = ls.split(), rs.split()
-        else:
-            words = text.split()
-            if len(words) >= 2:
-                mid = (len(words) + 1) // 2
-                ltoks, rtoks = words[:mid], words[mid:]
-            else:
-                word = words[0] if words else "·"
-                mid = max(1, len(word) // 2)
-                ltoks, rtoks = [word[:mid]], [word[mid:] or "·"]
-        if not ltoks or not rtoks:
-            joined = " ".join(ltoks + rtoks)
-            mid = max(1, len(joined) // 2)
-            ltoks, rtoks = [joined[:mid]], [joined[mid:] or "·"]
-        row_groups.append((_compact_ribbon_words(ltoks), _compact_ribbon_words(rtoks)))
-    return row_groups
+def _ribbon_parts(
+    ge: GlyphEngine,
+    glyph_defs: dict[str, str],
+    ribbons: tuple[str, str],
+    theme: ThemeSpec,
+    inks: tuple[str, str],
+    *,
+    left: float,
+    wing_starts: tuple[float, float],
+    wing_ends: tuple[float, float],
+    centers: tuple[float, float],
+    size: float,
+    marker_height: float,
+) -> Iterator[tuple[tuple[float, float, float, float], float, str]]:
+    """Lay out continuous phrases, then give each slash and word its own pivot and Act III dock."""
+    tracking = .055
+    lead, gap = 9.0, 8.0
+    rows = []
+    size_x = size
+    for row, text in enumerate(ribbons):
+        phrases = [" ".join(p.upper().split()) for p in text.split("//") if p.strip()]
+        # A single phrase stays intact, even in Act III. Alternate the two rows between wings.
+        cut = (len(phrases) + 1) // 2 if len(phrases) > 1 else 1 - row
+        groups = phrases[:cut], phrases[cut:]
+        rows.append(groups)
+        for side, group in enumerate(groups):
+            if not group:
+                continue
+            available = wing_ends[side] - wing_starts[side] - len(group) * lead - (len(group) - 1) * gap
+            bounds = [ge.measure_and_build(phrase, "bebas", tracking)[1] for phrase in group]
+            width = sum(b[2] - b[0] for b in bounds)
+            size_x = min(size_x, 100 * available / max(1, width))
 
-
-def _ink_width(ge: GlyphEngine, text: str, fs: float) -> float:
-    """Bebas caps ink width at `fs` (`measure_and_build` returns (minx, miny, maxx, maxy) in atlas units)."""
-    _, bnd, _ = ge.measure_and_build(text.upper(), "bebas", .1)
-    return max(1.0, (bnd[2] - bnd[0]) * fs / 100.0)
-
-
-def _brick_group_width(ge: GlyphEngine, texts: list[str], fs: float) -> float:
-    """Lead band + one seam before every brick; each brick = ink + 6.5 padding + 4 px slant."""
-    return 2.0 * _SIG_RIB_BAND + len(texts) * (_SIG_RIB_SEAM + 10.5) + sum(_ink_width(ge, t, fs) for t in texts)
-
-
-def _ribbon_font_size(
-    ge: GlyphEngine, row_groups: list[tuple[list[str], list[str]]], budget_l: float, budget_r: float, fs_max: float, fs_min: float,
-) -> float:
-    """One shared type size for every ribbon brick, shrunk just enough that each group fits its dock budget."""
-    fs = fs_max
-    for lbricks, rbricks in row_groups:
-        for texts, budget in ((lbricks, budget_l), (rbricks, budget_r)):
-            need = sum(_ink_width(ge, t, fs_max) for t in texts)
-            if need > 0.0:
-                over = _brick_group_width(ge, texts, fs_max) - need
-                fs = min(fs, fs_max * max(0.0, budget - over) / need)
-    return max(fs_min, fs)
+    # Reproduce the atlas advance of an ordinary space, including the side bearings.
+    # Scaling only the horizontal axis keeps both rows legible on narrow wings.
+    space = ge.measure_and_build(" ", "bebas", tracking)[2]
+    for row, groups in enumerate(rows):
+        x = left
+        cy = centers[row]
+        y = cy - marker_height / 2
+        color = theme.accent_alt if row else theme.accent
+        for side, group in enumerate(groups):
+            split = round(wing_starts[side] - x, 2)
+            for phrase in group:
+                d = f"M{x:.1f} {y + marker_height:g}l3-{marker_height:g}h3l-3 {marker_height:g}Z"
+                yield (x, y, x + 6, y + marker_height), split, f'<path d="{d}" fill="{color}"/>'
+                x += lead
+                lo, _, hi, _ = ge.measure_and_build(phrase, "bebas", tracking)[1]
+                advance = -lo
+                baseline = cy + .35 * size
+                for word in phrase.split():
+                    _, (bx, top, _, bottom), step = ge.measure_and_build(word, "bebas", tracking)
+                    px = x + (advance + bx) * size_x / 100
+                    svg, width = ge.text_use_g(
+                        word, px, baseline, size_x, inks[row], glyph_defs, "bebas", tracking, height_px=size,
+                    )
+                    yield (px, baseline + top * size / 100, px + width, baseline + bottom * size / 100), split, svg
+                    advance += step + space
+                x += (hi - lo) * size_x / 100 + gap
 
 
 def _sig_build_header(
@@ -2641,11 +2651,7 @@ def _sig_build_header(
     c_ink2: str,
     c_muted: str,
 ) -> tuple[list[_SigHeaderPart], float, float]:
-    """Build top-bar single-char wordmark particles + compact ribbon word bricks (persistent Layer 1).
-
-    Ribbon rows are laid out from measured ink widths (`cur_x += chip_w + seam`) so every brick is a
-    self-contained parallelogram with uniform constructivist seams and no trailing orphan band.
-    """
+    """Build persistent wordmark, slash and word particles for the top bar."""
     parts: list[_SigHeaderPart] = []
     max_wm_total, max_wm_half = 2.0 * _SIG_WM_MAX_HALF, _SIG_WM_MAX_HALF
     wml_display = 0.0
@@ -2752,47 +2758,17 @@ def _sig_build_header(
                 wmr_display = side_w + cursor_w
             x += side_w + 2.0
 
-    # Two compact rows of parallelogram ribbon bricks: lead band + word bricks, laid out by measured
-    # ink width with uniform seams. The row type scales so every group fits its Act III wing budget.
-    row_groups = _ribbon_row_groups(ribbons)
+    for box, dx3, svg in _ribbon_parts(
+        ge, glyph_defs, ribbons, theme, (c_ink1, c_ink2),
+        left=_SIG_WM_X0 + wml_display + 2.0 + wmr_display + _SIG_WING_GAP,
+        wing_starts=(_SIG_WINGS[0][0] + wml_display + _SIG_WING_GAP,
+                     _SIG_WINGS[1][0] + wmr_display + _SIG_WING_GAP),
+        wing_ends=(_SIG_WINGS[0][1] - 4, _SIG_WINGS[1][1] - 4),
+        centers=(29.5, 44.0), size=12.0, marker_height=11.0,
+    ):
+        add("r", *box, svg, dx3)
 
-    wing_w = _SIG_WINGS[0][1] - _SIG_WINGS[0][0] - 4.0  # 4 px air before the centre stage
-    fs = _ribbon_font_size(
-        ge, row_groups, wing_w - wml_display - _SIG_WING_GAP, wing_w - wmr_display - _SIG_WING_GAP, _SIG_FS_MAX, _SIG_FS_MIN,
-    )
-
-    x_rows = _SIG_WM_X0 + wml_display + 2.0 + wmr_display + _SIG_WING_GAP
-    for row, (lbricks, rbricks) in enumerate(row_groups):
-        y = _SIG_RIB_ROWS[row]
-        color_a = theme.accent_alt if row else theme.accent
-        bg = "var(--sc-alt)" if row else "var(--sc-strip-bg)"
-        fg = c_ink1 if row else "var(--sc-strip-fg)"
-        dock3_l = _SIG_WINGS[0][0] + wml_display + _SIG_WING_GAP - x_rows
-        dock3_r0 = _SIG_WINGS[1][0] + wmr_display + _SIG_WING_GAP
-
-        def _band(bx: float, dx3: float, fill: str) -> float:
-            d = f"M{bx:.1f} {y + _SIG_RIB_H:.1f}l{_SIG_RIB_BAND:g}-{_SIG_RIB_H:g}h{_SIG_RIB_BAND:g}l-{_SIG_RIB_BAND:g} {_SIG_RIB_H:g}Z"
-            add("r", bx, y, bx + 2.0 * _SIG_RIB_BAND, y + _SIG_RIB_H, f'<path d="{d}" fill="{fill}"/>', dx3)
-            return bx + 2.0 * _SIG_RIB_BAND + _SIG_RIB_SEAM
-
-        def _word(bx: float, label: str, dx3: float) -> float:
-            bw = _ink_width(ge, label, fs) + 6.5
-            d = f"M{bx:.1f} {y + _SIG_RIB_H:.1f}l4-{_SIG_RIB_H:g}h{bw:.1f}l-4 {_SIG_RIB_H:g}Z"
-            plate = f'<path d="{d}" fill="{bg}"/>'
-            lg, _ = ge.text_use_g(label.upper(), bx + 4.8, y + 10.1, fs, fg, glyph_defs, "bebas", .1, max_w=bw - 6.0, min_condense=.68)
-            add("r", bx, y, bx + bw + 4.0, y + _SIG_RIB_H, plate + lg, dx3)
-            return bx + bw + 4.0 + _SIG_RIB_SEAM
-
-        cur = _band(x_rows, dock3_l, color_a)
-        for lb in lbricks:
-            cur = _word(cur, lb, dock3_l)
-        x_r = cur
-        dock3_r = dock3_r0 - x_r
-        cur = _band(x_r, dock3_r, color_a)
-        for rb in rbricks:
-            cur = _word(cur, rb, dock3_r)
-
-    # Keep small highlights close to the passing edges of the letters and ribbon plates.
+    # Keep small highlights close to the passing edges of the letters and slashes.
     dust_shapes = ("M0-3 2 0 0 3-2 0Z", "M0-4 1-1 4 0 1 1 0 4-1 1-4 0-1-1Z", "M-3 1l2-3h4L2 1Z")
     dust_cols = (theme.accent, theme.accent_alt, theme.stage_light)
     if parts:
@@ -3169,9 +3145,9 @@ def _ink_motion(
                 else:
                     rise = -18 if crossing else -8
             elif glyph:
-                rise = 26 + .13 * (height - 95) - part.y if crossing else -12
+                rise = 24 + .13 * (height - 83) - part.y if crossing else -12
             else:
-                rise = (143 if part.y < 130 else 162) - part.y if crossing else 9
+                rise = (116 if part.y < sum(_ID_RIBBON_CENTERS) / 2 else 133) - part.y if crossing else 9
             rise *= .84 + .16 * strength
 
             def local(dx: float, dy: float, angle: float, scale: float) -> str:
@@ -3596,7 +3572,7 @@ def build_signature_svg(
     .sig-bg1 {{ clip-path: {full_poly}; }}
     .sig-crystal2 {{ opacity: 0; transform: translate(4px,-4px); }}
     .sig-header-popout {{ stroke-width: 0; }}
-    .sig-header-popout > :nth-child(-n+{n_letters}) {{ paint-order: stroke; stroke: var(--sc-bg); stroke-linejoin: round; }}
+    .sig-header-popout > :nth-child(-n+{n_letters}), .sig-header-popout > g > g[fill] {{ paint-order: stroke; stroke: var(--sc-bg); stroke-linejoin: round; }}
     .dust {{ stroke: none; transform-box: fill-box; transform-origin: center; transform: scale(0); }}
     .sig-char-popout {{ filter: drop-shadow(-2.2px 2.2px 0px rgba(17, 16, 36, 0.22)); }}
 """
@@ -3673,6 +3649,9 @@ def build_signature_svg(
     return sig_svg
 
 
+_ID_CARD_RECT = 'x="18" y="42" width="538" height="94" rx="3"'
+
+
 def _encode_id_stage_svg_strip(
     theme: ThemeSpec,
     border_css_color: str,
@@ -3681,11 +3660,7 @@ def _encode_id_stage_svg_strip(
     dark_border_css_color: str | None = None,
     force_dark: bool = False,
 ) -> tuple[str, int, int]:
-    """Build a full-card (`626 x 174`, inner card `x=18..556, y=36..168`) vector `data:image/svg+xml;base64,...` board strip.
-
-    Lives in Layer 4 (bottom) of root `<svg>`'s `background-image` so the roaming 2.5D catgirl (Layers 1..3)
-    pops cleanly IN FRONT OF the card roof (`y < 36`), left border (`x < 18` in Act II), and right border (`x > 556` in Acts I & III)!
-    """
+    """Build the 626 x 142 vector background behind the floating stars, holds and flights."""
     if theme.card_bg == "#0C0E14":
         l_bg, l_alt = "#F4F6FB", "#DFE5F2"
         d_bg, d_alt = theme.card_bg, theme.card_alt
@@ -3708,30 +3683,30 @@ def _encode_id_stage_svg_strip(
     # bays across cells so the direct-upload byte budget goes to the motion of the type.
     dark, mid, violet, blue = theme.stage_dark, theme.stage_mid, theme.accent, theme.accent_alt
     panels = (
-        f'<path class="ca" opacity=".58" d="M18 36H196L122 88 18 70Z"/>'
-        f'<path fill="{dark}" d="M316 36H556V168H286Z"/>'
-        f'<path fill="{mid}" d="M290 168L320 36 436 108ZM436 108L556 36V132Z"/>'
-        f'<use href="#s" transform="translate(436 102) scale(6.6)" fill="{violet}"/>'
-        f'<use href="#s" transform="translate(436 102) rotate(45) scale(5)" fill="{blue}"/>'
-        f'<use href="#s" x="524" y="52"/><use href="#s" x="338" y="142" fill="{blue}"/>'
-        f'<path fill="{violet}" d="M312 36h4l-30 132h-4Z"/>',
-        f'<path class="ca" opacity=".56" d="M382 168L444 36H556V168Z"/>'
-        f'<path fill="{dark}" d="M18 36H290L318 168H18Z"/>'
-        f'<path fill="{mid}" d="M18 36H208L266 168H18Z"/>'
-        f'<path fill="{violet}" d="M68 168L176 36h18L86 168Z"/>'
-        f'<path fill="{blue}" d="M94 168L202 36h8L102 168ZM290 36h4l28 132h-4Z"/>'
-        f'<use href="#s" x="58" y="56"/><use href="#s" x="250" y="138" fill="{violet}"/>',
-        f'<path class="ca" opacity=".55" d="M18 36H116L78 76 18 62ZM468 168L508 114H556V168Z"/>'
-        f'<path fill="{dark}" d="M154 36H422L442 168H136Z"/>'
-        f'<path fill="{mid}" d="M154 36L289 102 136 168ZM422 36L289 102 442 168Z"/>'
-        f'<path fill="{violet}" d="M196 36h16L380 168h-16ZM150 36h4L136 168h-4Z"/>'
-        f'<path fill="{blue}" d="M364 36h16L212 168h-16ZM422 36h4l20 132h-4Z"/>'
-        f'<use href="#s" transform="translate(289 98) scale(5.6)" fill="{mid}"/>'
-        f'<use href="#s" x="176" y="54"/><use href="#s" x="402" y="54"/>',
+        f'<path class="ca" opacity=".58" d="M18 42H196L122 79 18 66Z"/>'
+        f'<path fill="{dark}" d="M316 42H556V136H286Z"/>'
+        f'<path fill="{mid}" d="M290 136L320 42 436 93ZM436 93L556 42V110Z"/>'
+        f'<use href="#s" transform="translate(436 89) scale(5.2)" fill="{violet}"/>'
+        f'<use href="#s" transform="translate(436 89) rotate(45) scale(4)" fill="{blue}"/>'
+        f'<use href="#s" x="524" y="56"/><use href="#s" x="338" y="118" fill="{blue}"/>'
+        f'<path fill="{violet}" d="M312 42h4l-30 94h-4Z"/>',
+        f'<path class="ca" opacity=".56" d="M382 136L444 42H556V136Z"/>'
+        f'<path fill="{dark}" d="M18 42H290L318 136H18Z"/>'
+        f'<path fill="{mid}" d="M18 42H208L266 136H18Z"/>'
+        f'<path fill="{violet}" d="M68 136L176 42h18L86 136Z"/>'
+        f'<path fill="{blue}" d="M94 136L202 42h8L102 136ZM290 42h4l28 94h-4Z"/>'
+        f'<use href="#s" x="58" y="56"/><use href="#s" x="250" y="115" fill="{violet}"/>',
+        f'<path class="ca" opacity=".55" d="M18 42H116L78 71 18 60ZM468 136L508 98H556V136Z"/>'
+        f'<path fill="{dark}" d="M160 42H416L430 136H146Z"/>'
+        f'<path fill="{mid}" d="M160 42L289 89 146 136ZM416 42L289 89 430 136Z"/>'
+        f'<path fill="{violet}" d="M196 42h16L380 136h-16ZM156 42h4L146 136h-4Z"/>'
+        f'<path fill="{blue}" d="M364 42h16L212 136h-16ZM416 42h4l14 94h-4Z"/>'
+        f'<use href="#s" transform="translate(289 86) scale(4.5)" fill="{mid}"/>'
+        f'<use href="#s" x="176" y="56"/><use href="#s" x="402" y="56"/>',
     )
-    th, pad = 174, 4
+    th, pad = 142, 4
     defs_xml = [
-        '<rect id="box" x="18" y="36" width="538" height="132" rx="3"/>',
+        f'<rect id="box" {_ID_CARD_RECT}/>',
         '<use id="bd" href="#box" fill="none" stroke-width="2.3"/>',
         '<clipPath id="c"><use href="#box"/></clipPath>',
         '<path id="s" d="M0-10 2-2 10 0 2 2 0 10-2 2-10 0-2-2Z"/>',
@@ -3740,16 +3715,16 @@ def _encode_id_stage_svg_strip(
         defs_xml.append(f'<g id="a{i}" fill="{theme.stage_light}"><use href="#box" class="cb"/>{panels[i]}</g>')
     rows = [f'<use href="#a{i}"/>' for i in acts]
     if include_wipe_rows:
-        rows.append(f'<use href="#box" fill="{dark}"/><path fill="{mid}" d="M96 168L216 36H420L300 168Z"/>')
+        rows.append(f'<use href="#box" fill="{dark}"/><path fill="{mid}" d="M96 136L216 42H420L300 136Z"/>')
         # Sweep the new bay in through a slanted mask and mark its leading edge.
         for prev, nxt, x, dx in ((0, 1, 442, 28), (1, 2, 290, -28), (1, 2, 436, 28), (2, 0, 370, -28), (2, 0, 230, -28)):
             edge = 18 if dx > 0 else 556
             key = f"w{len(rows)}"
-            defs_xml.append(f'<clipPath id="{key}"><path d="M{edge} 36H{x}l{dx} 132H{edge}Z"/></clipPath>')
+            defs_xml.append(f'<clipPath id="{key}"><path d="M{edge} 42H{x}l{dx} 94H{edge}Z"/></clipPath>')
             rows.append(
                 f'<use href="#a{prev}"/><use href="#a{nxt}" clip-path="url(#{key})"/>'
-                f'<path d="M{x} 36l{dx} 132" stroke="{violet}" stroke-width="12"/>'
-                f'<path d="M{x + 9} 36l{dx} 132" stroke="{blue}" stroke-width="6"/>'
+                f'<path d="M{x} 42l{dx} 94" stroke="{violet}" stroke-width="12"/>'
+                f'<path d="M{x + 9} 42l{dx} 94" stroke="{blue}" stroke-width="6"/>'
             )
     sh = len(rows) * (th + pad) - pad
     cells = "".join(
@@ -3786,11 +3761,11 @@ class _IdentityPart:
         return 0, 288, self.split, 0
 
 
-# 626x174 stage: inner card x=18..556 / y=36..168 with a 14 px safe margin for resting ink, the Act III
-# left ribbons must stop short of the centred character (ink x >= 141), and flight stays inside the canvas.
-_ID_SAFE = (32.0, 50.0, 542.0, 154.0)
-_ID_LEFT_LIMIT = 135.0
-_ID_FLIGHT_BOUNDS = (4.0, 4.0, 622.0, 170.0)
+# Resting ink stays within the 94 px card. The two lower flight lanes skim the floor.
+_ID_SAFE = (32.0, 53.0, 542.0, 125.0)
+_ID_LEFT_LIMIT = 136.0
+_ID_RIBBON_CENTERS = (101.0, 118.5)
+_ID_FLIGHT_BOUNDS = (4.0, 4.0, 622.0, 138.0)
 
 
 _SVG_NUMBER = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[Ee][-+]?\d+)?"
@@ -3931,29 +3906,13 @@ def _chunk_text(text: str, n_chunks: int) -> list[str]:
     return [text[cuts[i]:cuts[i + 1]] for i in range(k) if cuts[i + 1] > cuts[i]]
 
 
-def _compact_ribbon_words(tokens: list[str]) -> list[str]:
-    """Keep 1..2 word/phrase bricks per ribbon side so both rows total 10..14 particle bricks."""
-    if len(tokens) <= 2:
-        return tokens or ["·"]
-    total = sum(len(t) for t in tokens)
-    target = total / 2.0
-    acc = 0
-    cut = 1
-    for i, tk in enumerate(tokens[:-1]):
-        acc += len(tk)
-        if acc >= target:
-            cut = i + 1
-            break
-    return [" ".join(tokens[:cut]), " ".join(tokens[cut:])]
-
-
 def _identity_parts(
     owner: str, cfg: ProfileConfig, theme: ThemeSpec, ge: GlyphEngine, glyph_defs: dict[str, str], ribbons: tuple[str, str],
 ) -> list[_IdentityPart]:
     """Share all home coordinates between static poses, reduced motion and animated output."""
     parts: list[_IdentityPart] = []
     ink = "var(--sc-ink1)"
-    left, baseline = 47, 95
+    left, center_y = 46, 71.5
     if cfg.wordmark_svg_content:
         fragment = cfg.wordmark_svg_content
         for token, value in {
@@ -3969,8 +3928,8 @@ def _identity_parts(
             cut = min(range(1, len(glyphs)), key=lambda i: abs((glyphs[i - 1][1] + glyphs[i][0]) / 2 - target), default=1)
             right = glyphs[cut][0] if cut < len(glyphs) else x1
             scale = min(.45, 96 / max(1, glyphs[cut - 1][1] - x0), 89 / max(1, x1 - right),
-                        44 / max(1, y1 - y0), 192 / max(1, x1 - x0))
-            tx, ty = left - x0 * scale, 96 - y1 * scale
+                        35 / max(1, y1 - y0), 192 / max(1, x1 - x0))
+            tx, ty = left - x0 * scale, center_y - (y0 + y1) * scale / 2
             for start, stop, split in ((0, cut, -8), (cut, len(glyphs), round(451 - tx - right * scale, 1))):
                 # Bound CSS size for ornate marks with many isolated strokes. Never cut across the central gap.
                 step = 1 if len(glyphs) <= 8 else math.ceil((stop - start) / 4)
@@ -3994,7 +3953,9 @@ def _identity_parts(
         tracking = .02
         bounds = [ge.measure_and_build(word, face, tracking)[1] if word else (0.0, -75.0, 1.0, 0.0) for word in halves]
         size = min(42.0, 9600 / max(bounds[0][2] - bounds[0][0], 1), 7900 / max(bounds[1][2] - bounds[1][0], 1))
-        height = min(42.0, size * 1.48)
+        top_y, bottom_y = min(b[1] for b in bounds), max(b[3] for b in bounds)
+        height = min(44.0, max(32.0, size * 1.48), 3500 / max(1, bottom_y - top_y))
+        baseline = center_y - (top_y + bottom_y) * height / 200
         if len(label) <= 12:
             chunk_lists = [list(halves[0]), list(halves[1])]
         else:
@@ -4026,62 +3987,21 @@ def _identity_parts(
                 parts.append(_IdentityPart("g", (px, baseline + top * height / 100, x1, baseline + bottom * height / 100), split, svg))
             x += (hi - lo) * size / 100 + 2
 
-    # Ribbons: compact constructivist parallelogram word bricks laid out by measured ink width
-    # (`cur_x += chip_w + seam`), so every brick is a self-contained tile with uniform seams and no
-    # orphan trailing band. The left group docks under the left wordmark half in Act III and must stop
-    # short of the centred character; the right group docks on the right wing inside the card margin.
-    row_groups = _ribbon_row_groups(ribbons)
-    fs_max, fs_min, seam, band = 10.0, 7.0, _SIG_RIB_SEAM, _SIG_RIB_BAND
-    x_l0s = (46.0, 42.0)
-    x_r3s = (449.0, 445.0)
-    fs = fs_max
-    for row, (lbricks, rbricks) in enumerate(row_groups):
-        # 0.1 px of slack absorbs the rounded Act III dock so a group fitted to its budget never crosses it.
-        fs = min(fs, _ribbon_font_size(
-            ge, [(lbricks, rbricks)], _ID_LEFT_LIMIT - (x_l0s[row] - 8.0) - 0.1, _ID_SAFE[2] - x_r3s[row] - 0.1, fs_max, 0.0,
-        ))
-    fs = max(fs_min, fs)
-
-    for row, (lbricks, rbricks) in enumerate(row_groups):
-        y = 109 + 24 * row
-        color_a = theme.accent_alt if row else theme.accent
-        bg = "var(--sc-alt)" if row else "var(--sc-strip-bg)"
-        fg = ink if row else "var(--sc-strip-fg)"
-
-        def _add_band(bx: float, split: float) -> float:
-            d = f"M{bx:.1f} {y + 17}l{band:g}-17h{band:g}l-{band:g} 17Z"
-            parts.append(_IdentityPart("r", (bx, y, bx + 2.0 * band, y + 17), split, f'<path d="{d}" fill="{color_a}"/>'))
-            return bx + 2.0 * band + seam
-
-        def _add_word(bx: float, label: str, split: float) -> float:
-            bw = _ink_width(ge, label, fs) + 6.5
-            d = f"M{bx:.1f} {y + 17}l4-17h{bw:.1f}l-4 17Z"
-            plate = f'<path d="{d}" fill="{bg}"/>'
-            label_g, _ = ge.text_use_g(
-                label.upper(), bx + 4.8, y + 12.1, fs, fg, glyph_defs, "bebas", .1,
-                max_w=bw - 6.0, min_condense=.68,
-            )
-            parts.append(_IdentityPart("r", (bx, y, bx + bw + 4.0, y + 17), split, plate + label_g))
-            return bx + bw + 4.0 + seam
-
-        cur = _add_band(x_l0s[row], -8.0)
-        for lb in lbricks:
-            cur = _add_word(cur, lb, -8.0)
-        x_r0 = cur
-        split_r = round(x_r3s[row] - x_r0, 2)
-        cur = _add_band(x_r0, split_r)
-        for rb in rbricks:
-            cur = _add_word(cur, rb, split_r)
+    for box, split, svg in _ribbon_parts(
+        ge, glyph_defs, ribbons, theme, (ink, "var(--sc-ink2)"),
+        left=44.0, wing_starts=(36.0, 442.0), wing_ends=(_ID_LEFT_LIMIT, _ID_SAFE[2] - .1),
+        centers=_ID_RIBBON_CENTERS, size=14.5, marker_height=13.0,
+    ):
+        parts.append(_IdentityPart("r", box, split, svg))
     return parts
 
 
-# Character head anchors for the 626x174 full-card stage.
-# The baked `id_strips.json` carries `hold_heads` and `motion_heads`, with these card-coordinate defaults.
-_ID_HOLD_FALLBACK = {"1": [425.7, 94.0], "2": [219.6, 86.4], "3": [294.7, 81.4]}
+# Card-coordinate defaults for strips without head metadata.
+_ID_HOLD_FALLBACK = {"1": [437.8, 84.2], "2": [205.9, 77.3], "3": [293.2, 72.6]}
 _ID_MOTION_FALLBACK = {
-    "1": [[412.9, 127.1], [370.6, 120.6], [254.1, 92.3], [241.8, 79.7]],
-    "2": [[196.4, 100.2], [233.4, 118.9], [266.0, 79.2], [291.4, 106.8]],
-    "3": [[324.3, 99.1], [422.2, 52.9], [419.6, 90.7], [423.5, 109.2]],
+    "1": [[427.9, 94], [364.5, 100], [279.3, 82], [215.9, 77]],
+    "2": [[209.7, 93], [233.5, 82], [265.6, 93], [289.4, 78]],
+    "3": [[299.4, 88], [338.9, 74], [392.1, 80], [431.6, 83]],
 }
 
 
@@ -4121,15 +4041,15 @@ def _identity_motion(
             )
         ink = wordmark if part.kind == "g" else ribbons
         ink.append(f'<g class="{name}" transform-origin="{part.x:.1f} {part.y:.1f}">{part.svg}{particle}</g>')
-    css.append(".mark{paint-order:stroke;stroke:var(--sc-bg);stroke-width:0;stroke-linejoin:round}"
-               ".mark path,.mark polygon,defs path{vector-effect:non-scaling-stroke}"
-               "@keyframes rim{0%,82%{stroke-width:0}90%,96%{stroke-width:4}100%{stroke-width:0}}"
+    css.append(".mark,.terms{paint-order:stroke;stroke:var(--sc-bg);stroke-width:0;stroke-linejoin:round}"
+               ".terms{--rim:10px}.terms>g>path{stroke:none}.mark path,.mark polygon{vector-effect:non-scaling-stroke}"
+               "@keyframes rim{0%,82%{stroke-width:0}90%,96%{stroke-width:var(--rim,4px)}100%{stroke-width:0}}"
                ".dust{stroke:none;transform:scale(0)}@keyframes dust{"
                "0%,87%{transform:translate(10px,0) rotate(0deg) scale(0)}91%{transform:translate(20px,2px) rotate(34deg) scale(.68)}"
                "97%,100%{transform:translate(32px,6px) rotate(81deg) scale(0)}}")
     seconds = act_ms / 1000
-    boot.append(f".mark{{animation:rim {seconds:g}s ease-in-out infinite}}.dust{{animation:dust {seconds:g}s ease-in-out infinite}}")
-    return "".join(css), "".join(boot), f'<g class="mark">{"".join(wordmark)}</g>{"".join(ribbons)}'
+    boot.append(f".mark,.terms{{animation:rim {seconds:g}s ease-in-out infinite}}.dust{{animation:dust {seconds:g}s ease-in-out infinite}}")
+    return "".join(css), "".join(boot), f'<g class="mark">{"".join(wordmark)}</g><g class="terms">{"".join(ribbons)}</g>'
 
 
 def build_identity_signature_svg(
@@ -4143,7 +4063,7 @@ def build_identity_signature_svg(
     cjk_font_path: str | None = None,
     char_dir_override: Path | None = None,
 ) -> str:
-    """Build the 626x174 identity signature with roaming WebP strips and independently moving vector type."""
+    """Build the 626x142 identity signature with roaming WebP strips and independently moving vector type."""
     if signature_theme not in ("auto", "light", "dark"):
         raise ValueError(f"signature_theme must be 'auto', 'light', or 'dark', got {signature_theme!r}")
     theme = THEMES[variant_id]
@@ -4170,7 +4090,7 @@ def build_identity_signature_svg(
     dark_border = "rgba(86,136,232,0.38)" if theme.card_bg == "#0C0E14" else "rgba(177,102,255,0.40)"
 
     svg_w = float(strips["svg_w"])
-    svg_w_i = round(svg_w)
+    svg_w_i, svg_h_i = round(svg_w), round(strips["svg_h"])
     glyph_defs: dict[str, str] = {}
     parts = _identity_parts(owner, cfg, theme, ge, glyph_defs, derive_ribbons(cfg, st_dict, ge))
 
@@ -4180,15 +4100,15 @@ def build_identity_signature_svg(
     motifs = (
         f'<path class="sig-bm-a" d="M190 192l46-180h12l-46 180Z" fill="{accent}"/>'
         f'<path class="sig-bm-b" d="M209 192l46-180h8l-46 180Z" fill="{alt}"/>'
-        f'<g transform="translate(258 67)"><path class="sig-st-a" d="{star}" fill="{accent}"/></g>'
-        f'<path d="M274 44l2 6 6 2-6 2-2 6-2-6-6-2 6-2Z" fill="{alt}"/>',
+        f'<g transform="translate(262 72)"><path class="sig-st-a" d="{star}" fill="{accent}"/></g>'
+        f'<path d="M278 51l2 6 6 2-6 2-2 6-2-6-6-2 6-2Z" fill="{alt}"/>',
         f'<path class="sig-bm-b" d="M418 192l90-180h12l-90 180Z" fill="{alt}"/>'
-        f'<g transform="translate(528 60) scale(.75)" fill="none" stroke="{alt}">'
+        f'<g transform="translate(539 56) scale(.42)" fill="none" stroke="{alt}">'
         f'<path class="sig-st-a" d="M0-21 21 0 0 21-21 0ZM0-27v10M0 17v10M-27 0h10M17 0h10"/>'
         f'<path class="sig-ret-in" d="{star}" stroke="{accent}" stroke-width="1.5"/></g>',
         f'<path class="sig-bm-a" d="M76 192l37-180h9L85 192Z" fill="{accent}"/>'
         f'<path class="sig-bm-b" d="M463 192l39-180h8l-39 180Z" fill="{alt}"/>'
-        f'<g transform="translate(526 61) scale(.77)"><path class="sig-st-a" d="{star}" fill="{accent}"/></g>',
+        f'<g transform="translate(547 50) scale(.36)"><path class="sig-st-a" d="{star}" fill="{accent}"/></g>',
     )
 
     hold_x0_default, hold_w = float(strips["hold_x0"]), float(strips["hold_w"])
@@ -4240,14 +4160,14 @@ def build_identity_signature_svg(
                 f"    @media (prefers-color-scheme:dark){{svg{{{dark_vars}}}}}"
             )
 
-        static_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w_i} 174" width="{svg_w_i}" height="174" role="img" aria-label="{safe_owner} // GitHub Identity Signature">
+        static_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w_i} {svg_h_i}" width="{svg_w_i}" height="{svg_h_i}" role="img" aria-label="{safe_owner} // GitHub Identity Signature">
   <style>
 {st_css}
     .sig-bm-a,.sig-bm-b{{opacity:.24}}
     svg{{background-image:url("data:image/webp;base64,{sh_b64}"),var(--bg-st);background-repeat:no-repeat;background-size:{sz_h_1row},100% 100%;background-position:{xp_h_st} 0%,0% 0%}}
   </style>
   <defs>
-    <clipPath id="sigCardClip"><rect x="18" y="36" width="538" height="132" rx="3"/></clipPath>
+    <clipPath id="sigCardClip"><rect {_ID_CARD_RECT}/></clipPath>
     {glyph_defs_joined}
   </defs>
   <g clip-path="url(#sigCardClip)">{motifs[act_idx - 1]}{static_ink}</g>
@@ -4428,10 +4348,10 @@ def build_identity_signature_svg(
     )
     act_dur = round(act_ms)
     star_esc_kf = (
-        "0%,26.8%{transform:translateX(332px);translate:0 96px;rotate:0deg;scale:0}"
-        "28%{scale:1}30.5%{translate:0 90px}31.5%{transform:translateX(147px)}"
+        "0%,26.8%{transform:translateX(340px);translate:0 86px;rotate:0deg;scale:0}"
+        "28%{scale:1}30.5%{translate:0 78px}31.5%{transform:translateX(147px)}"
         "32.5%{translate:0 23px;scale:.88}"
-        "33.3%,100%{transform:translateX(262px);translate:0 44px;rotate:360deg;scale:0}"
+        "33.3%,100%{transform:translateX(263px);translate:0 27px;rotate:360deg;scale:0}"
     )
 
     id_top_css = (
@@ -4469,9 +4389,9 @@ def build_identity_signature_svg(
 
     # Zero <image>, <title>, or <desc> tags: 100% pure Discourse UploadCreator::ALLOWED_SVG_ELEMENTS!
     id_svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w_i} 174" width="{svg_w_i}" height="174" role="img" aria-label="{safe_owner} // GitHub Identity Signature">'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w_i} {svg_h_i}" width="{svg_w_i}" height="{svg_h_i}" role="img" aria-label="{safe_owner} // GitHub Identity Signature">'
         f"<style>{id_top_css}</style>"
-        f'<defs><clipPath id="sigCardClip"><rect x="18" y="36" width="538" height="132" rx="3"/></clipPath>'
+        f'<defs><clipPath id="sigCardClip"><rect {_ID_CARD_RECT}/></clipPath>'
         f'{glyph_defs_joined}</defs><g clip-path="url(#sigCardClip)">{bays}</g>'
         f'{moving_ink}{esc_star_fg}<style>{id_boot_css}</style></svg>\n'
     )
@@ -4576,14 +4496,14 @@ def main() -> None:
         type=Path,
         action="append",
         default=None,
-        help="Optional <=200KB pure-<path> 626x174 2.5D evergreen identity signature output path (.svg, .png, or .webp; repeatable)",
+        help="Optional <=200KB 626x142 2.5D evergreen identity signature output path (.svg, .png, or .webp; repeatable)",
     )
     ap.add_argument(
         "--identity-signature-dark-output",
         type=Path,
         action="append",
         default=None,
-        help="Optional always-dark <=200KB pure-<path> 626x174 2.5D evergreen identity signature output path (.svg, .png, or .webp; repeatable)",
+        help="Optional always-dark <=200KB 626x142 2.5D evergreen identity signature output path (.svg, .png, or .webp; repeatable)",
     )
     ap.add_argument(
         "--signature-theme",
@@ -4689,7 +4609,7 @@ def main() -> None:
         )
         for id_p in args.identity_signature_output:
             write_signature_output(id_svg, id_p)
-            print(f"Rendered 626x174 identity signature ({variant_id}, theme={args.signature_theme}) -> {id_p} ({id_p.stat().st_size:,} bytes)")
+            print(f"Rendered 626x142 identity signature ({variant_id}, theme={args.signature_theme}) -> {id_p} ({id_p.stat().st_size:,} bytes)")
 
     if args.identity_signature_dark_output:
         id_dark_svg = build_identity_signature_svg(
@@ -4704,7 +4624,7 @@ def main() -> None:
         )
         for id_dp in args.identity_signature_dark_output:
             write_signature_output(id_dark_svg, id_dp)
-            print(f"Rendered 626x174 identity signature ({variant_id}, theme=dark) -> {id_dp} ({id_dp.stat().st_size:,} bytes)")
+            print(f"Rendered 626x142 identity signature ({variant_id}, theme=dark) -> {id_dp} ({id_dp.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":

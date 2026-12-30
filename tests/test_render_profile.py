@@ -113,8 +113,8 @@ class RenderProfileTests(unittest.TestCase):
         bobjs = ET.fromstring(anim_svg)
         h_ids = sorted({m.group(1) for el in bobjs.iter() if (m := re.match(r"^h(\d+)$", el.get("class") or ""))})
         b_ids = sorted({m.group(1) for el in bobjs.iter() if (m := re.match(r"^b(\d+)$", el.get("class") or ""))})
-        # 12 single-char wordmark blocks + 8 ribbon bricks (lead band + 1 word brick per side, 2 rows; no end cap).
-        self.assertEqual(len(h_ids), 20, "default owner: 12 single-char wordmark + 8 compact ribbon bricks")
+        # The two bio lines have no internal // separator. Each gets one slash and two words.
+        self.assertEqual(len(h_ids), 18, "12 wordmark letters, 2 slashes and 4 words")
         self.assertEqual(len(b_ids), 42, "Act I 19 + Act II 11 + Act III 12 modular blocks")
         self.assertEqual(len(root.findall('.//*[@class="dust"]')), 6)
         style_els = [el for el in bobjs if el.tag.endswith("style")]
@@ -176,7 +176,7 @@ class RenderProfileTests(unittest.TestCase):
         groups = [el for el in root.iter() if el.get("clip-path") in ("url(#sigPopClip)", "url(#sigCardClip)")]
         self.assertEqual([g.get("class") for g in groups], [None, "sig-header-popout", "sig-char-popout"])
         g_tag = "{http://www.w3.org/2000/svg}g"
-        self.assertEqual(len(groups[1].findall(g_tag)), 20)
+        self.assertEqual(len(groups[1].findall(g_tag)), len(h_ids))
         card_cls = [el.get("class") or "" for el in groups[0].iter(g_tag)]
         self.assertFalse(any(c.startswith("h") for c in card_cls), "header ink must leave the card clip")
         self.assertEqual(sum(c.startswith("b") for c in card_cls), 42, "all 42 modular data blocks stay inside the card clip")
@@ -200,7 +200,7 @@ class RenderProfileTests(unittest.TestCase):
             raise AssertionError("no matrix stop")
         # The pounce reaches the right edge of each line before the left edge.
         self.assertLess(first_matrix_pct(kf_tracks["h11"]), first_matrix_pct(kf_tracks["h0"]))
-        self.assertLess(first_matrix_pct(kf_tracks["h15"]), first_matrix_pct(kf_tracks["h12"]))
+        self.assertLess(first_matrix_pct(kf_tracks["h14"]), first_matrix_pct(kf_tracks["h12"]))
         self.assertLess(first_matrix_pct(kf_tracks["b13"]), first_matrix_pct(kf_tracks["b2"]))
         self.assertLess(first_matrix_pct(kf_tracks["b16"]), first_matrix_pct(kf_tracks["b2"]))
         # Act II modular blocks hold seamlessly >= 2.7 s (20% of 13.5 s cycle) at exact 0 px.
@@ -240,7 +240,7 @@ class RenderProfileTests(unittest.TestCase):
             self.assertEqual(len(st_root.findall('.//*[@transform-origin]')), 0)
             st_h = sum(1 for el in st_root.iter() if re.match(r"^h\d+$", el.get("class") or ""))
             st_b = sum(1 for el in st_root.iter() if re.match(r"^b\d+$", el.get("class") or ""))
-            self.assertEqual(st_h, 20)
+            self.assertEqual(st_h, len(h_ids))
             self.assertEqual(st_b, {1: 19, 2: 11, 3: 12}[p_idx])
 
         # Boundary guard: .gif extension MUST be rejected; .svg and raster snapshots succeed
@@ -693,12 +693,12 @@ class RenderProfileTests(unittest.TestCase):
         # Works with stats=None (zero GitHub API dependency when ribbons are configured!)
         id_svg = rp.build_identity_signature_svg("ada-lovelace", "01_gemini", cfg)
         root = ET.fromstring(id_svg)
-        self.assertEqual((root.attrib["width"], root.attrib["height"]), ("626", "174"))
+        self.assertEqual((root.attrib["width"], root.attrib["height"]), ("626", "142"))
         self.assertLessEqual(int(root.attrib["width"]), 700)
         self.assertLessEqual(int(root.attrib["height"]), 220)
         assert_survives_discourse_clean_svg(id_svg)
         size_bytes = len(id_svg.encode("utf-8"))
-        # Nine unsplit hold/idle tiles and twelve roaming cels share this budget with the type.
+        # Six hold/idle tiles and the roaming cels share this budget with the type.
         self.assertLessEqual(size_bytes, 197_500, f"Identity signature exceeds raw 197.5 KB ceiling: {size_bytes:,} bytes")
         self.assertLessEqual(size_bytes, 200_000)
         # Full 3-act character animation retained via Discourse-safe root-<svg> multi-layer CSS background strips (zero <image> tags!)
@@ -713,7 +713,7 @@ class RenderProfileTests(unittest.TestCase):
         g_bodies = [el for el in bodies if el.attrib["class"].startswith("g")]
         r_bodies = [el for el in bodies if el.attrib["class"].startswith("r")]
         self.assertEqual(len(g_bodies), len("ada-lovelace"), "<=12 char handle -> one particle block per character")
-        self.assertTrue(10 <= len(r_bodies) <= 14, "ribbon word bricks must be modular 10..14 particles")
+        self.assertEqual(len(r_bodies), 10, "4 phrase markers and 6 individual words")
         self.assertFalse(any(el.attrib["class"].startswith("t") for el in bodies))
         self.assertTrue(8 <= len(root.findall('.//*[@class="dust"]')) <= 14)
         mark_el = root.find('.//*[@class="mark"]')
@@ -797,11 +797,15 @@ class RenderProfileTests(unittest.TestCase):
         act_hold_xs: dict[int, float] = {}
         for act_idx, (p_lo, p_hi) in enumerate(((0.0, 27.7), (33.33, 61.0), (66.66, 94.3)), start=1):
             # Extract 2nd layer (`holds_b64`) background-position across each act's hold span
-            act_h_pos = {pos.split(",")[1].strip() for pct, pos in stops if p_lo <= float(pct) <= p_hi}
-            self.assertGreaterEqual(
-                len(act_h_pos), 3, f"Act {act_idx} hold must animate across >=3 smooth unsplit micro-idle poses, got {act_h_pos}"
-            )
-            sample_x_pct = float(next(iter(act_h_pos)).split()[0].rstrip("%"))
+            poses = []
+            for pct, pos in stops:
+                hold = pos.split(",")[1].strip()
+                if p_lo <= float(pct) <= p_hi and (not poses or poses[-1] != hold):
+                    poses.append(hold)
+            self.assertEqual(len(set(poses)), 2)
+            self.assertEqual(poses, [poses[0], poses[1], poses[0], poses[1], poses[0]],
+                             f"Act {act_idx} must make two full round trips to the master")
+            sample_x_pct = float(poses[0].split()[0].rstrip("%"))
             act_hold_xs[act_idx] = sample_x_pct
         # Full-card 3-station roaming invariant: Act I Far-Right (>=95%), Act II Far-Left (<=5%), Act III Dead-Center (35%..55%)!
         self.assertGreaterEqual(act_hold_xs[1], 95.0)
@@ -820,6 +824,7 @@ class RenderProfileTests(unittest.TestCase):
         for p_idx in (1, 2, 3):
             id_static = rp.build_identity_signature_svg("ada-lovelace", "01_gemini", cfg, pose_override=p_idx)
             assert_survives_discourse_clean_svg(id_static)
+            self.assertEqual(ET.fromstring(id_static).get("viewBox"), "0 0 626 142")
             self.assertNotIn("@keyframes", id_static)
             self.assertLess(len(id_static.encode("utf-8")), 55_000)
 
@@ -910,6 +915,33 @@ class RenderProfileTests(unittest.TestCase):
                         self.assertLessEqual(x, bounds[2] + 0.6, f"{label}: {track_of(part, i)} matrix cuts the right edge")
                         self.assertLessEqual(y, bounds[3] + 0.6, f"{label}: {track_of(part, i)} matrix cuts the bottom edge")
 
+    def _assert_ribbon_ink(self, parts: list, ribbons: tuple[str, str], theme: rp.ThemeSpec) -> None:
+        """Read the actual glyph references. A word must have its own pivot and no backing path."""
+        particles = iter(p for p in parts if p.kind == "r")
+        for row, line in enumerate(ribbons):
+            for phrase in line.split("//"):
+                marker = next(particles)
+                slash = ET.fromstring(f"<g>{marker.svg}</g>").find("path")
+                self.assertIsNotNone(slash)
+                assert slash is not None
+                self.assertEqual(slash.get("fill"), theme.accent_alt if row else theme.accent)
+                self.assertLess(marker.box[2] - marker.box[0], marker.box[3] - marker.box[1])
+                previous = None
+                for word in phrase.upper().split():
+                    part = next(particles)
+                    body = ET.fromstring(f"<g>{part.svg}</g>")
+                    self.assertFalse([p for p in body.iter("path") if p.get("class") != "dust"])
+                    self.assertEqual(body[0].get("fill"), f"var(--sc-ink{row + 1})")
+                    glyphs = "".join(chr(int(u.attrib["href"][2:], 16)) for u in body.iter("use"))
+                    self.assertEqual(glyphs, word)
+                    self.assertEqual(part.docks, marker.docks)
+                    if previous:
+                        gap = part.box[0] - previous.box[2]
+                        self.assertGreater(gap, 0)
+                        self.assertLess(gap, .65 * (marker.box[3] - marker.box[1]), "excessive word spacing")
+                    previous = part
+        self.assertIsNone(next(particles, None))
+
     def test_signature_header_docks_gaps_and_flight_bounds(self) -> None:
         import build_readme_examples as bre
 
@@ -944,8 +976,7 @@ class RenderProfileTests(unittest.TestCase):
                     rb_left = min(b[0] for k, b in wing if k == "r")
                     self.assertGreaterEqual(rb_left - wm_right, rp._SIG_WING_GAP - 0.02, f"Act III wing {lo}: gap {rb_left - wm_right:.2f}")
                     self.assertLessEqual(max(b[2] for _, b in wing), hi + 0.02)
-                # Ribbon bricks are compact tiles: every row is [lead band][word bricks] with no orphan end cap.
-                self.assertEqual(sum(1 for p in parts if p.kind == "r"), sum(2 + len(l) + len(r) for l, r in rp._ribbon_row_groups(ribbons)))
+                self._assert_ribbon_ink(parts, ribbons, theme)
                 # Dense flight: every matrix stop of every header block stays inside the pop-out skyline.
                 svg = rp.build_signature_svg(owner, "01_gemini", st, sync, cfg)
                 self._assert_flight_inside(svg, parts, rp._SIG_POP_BOUNDS, owner, track_of=lambda p, i: f"h{i}")
@@ -975,14 +1006,11 @@ class RenderProfileTests(unittest.TestCase):
             boxes = self._docked_boxes(parts, act)
             self._assert_boxes_inside(boxes, rp._ID_SAFE, f"lite Act {act}")
             self._assert_boxes_disjoint(boxes, f"lite Act {act}")
-        # Act III left ribbons stop short of the centred character silhouette (ink x >= 141).
+        # Three words on the first left wing and two on the second, each with one slash.
         left3 = [b for k, b in self._docked_boxes(parts, 3) if k == "r" and b[2] < 300.0]
-        self.assertEqual(len(left3), 6)
+        self.assertEqual(len(left3), 7)
         self.assertLessEqual(max(b[2] for b in left3), rp._ID_LEFT_LIMIT)
-        # Compact tiles: [lead band][word bricks] per side, no orphan trailing band.
-        groups = rp._ribbon_row_groups(bre.LOREM_RIBBONS)
-        self.assertEqual(sum(1 for p in parts if p.kind == "r"), sum(2 + len(l) + len(r) for l, r in groups))
-        self.assertEqual(sum(1 for p in parts if p.kind == "r" and "<use" not in p.svg), 4, "exactly one lead band per group")
+        self._assert_ribbon_ink(parts, bre.LOREM_RIBBONS, theme)
         svg = rp.build_identity_signature_svg(bre.LOREM_OWNER, "01_gemini", cfg, stats=bre.lorem_ipsum_stats())
         self._assert_flight_inside(svg, parts, rp._ID_FLIGHT_BOUNDS, "lite")
 
@@ -1031,7 +1059,7 @@ class RenderProfileTests(unittest.TestCase):
         for act in (1, 2, 3):
             mask = bytearray(680 * 180)
             for key in sig_meta:
-                if key == f"s{act}" or key.startswith(f"s{act}_i"):
+                if key == f"s{act}" or key.startswith(f"s{act}_"):
                     im = Image.open(sig_dir / f"{key}.webp").convert("RGBA")
                     x, y, w, h = sig_meta[key]
                     cells = opaque_cells(im.getchannel("A").tobytes(), im.width, im.height, x, y, w, h, 680, 180)
@@ -1043,28 +1071,52 @@ class RenderProfileTests(unittest.TestCase):
                 if b.act == act:
                     self.assertFalse(touches(mask, (b.x0, b.y0, b.x1, b.y1), 680), f"680x180 Act {act}: data block {(b.x0, b.y0, b.x1, b.y1)} overlaps the character alpha")
 
-        # 626x174 identity signature: the character is a root CSS background strip; decode its hold rows.
+        # Audit the actual WebP rows at their native resolution, including the
+        # independent crystal strip, both breeze poses and the static composites.
         svg = rp.build_identity_signature_svg(bre.LOREM_OWNER, "01_gemini", cfg, stats=st)
         strips = json.loads((sig_dir / "id_strips.json").read_text(encoding="utf-8"))
         b64s = re.findall(r'data:image/webp;base64,([^"]+)', svg)
         self.assertEqual(len(b64s), 3)
-        holds_im = Image.open(io.BytesIO(base64.b64decode(b64s[1]))).convert("RGBA")
-        crys_im = Image.open(io.BytesIO(base64.b64decode(b64s[0]))).convert("RGBA")
-        th, pad = int(strips["hold_th"]), int(strips["hold_pad"])
+        self.assertEqual(set(strips["hold_rows"]), {"p1", "p2", "p3", "p1_i1", "p2_i2", "p3_i2"})
+
+        def alpha(b64: str) -> Image.Image:
+            return Image.open(io.BytesIO(base64.b64decode(b64))).getchannel("A")
+
+        def strip_row(im: Image.Image, layer: str, row: int) -> Image.Image:
+            h = strips[f"{layer}_th"]
+            y = row * (h + strips[f"{layer}_pad"])
+            return im.crop((0, y, im.width, y + h))
+
+        holds = alpha(b64s[1])
+        self.assertGreaterEqual(holds.width / strips["hold_w"], 1.28)
+        self.assertGreaterEqual(strips["hold_th"] / 142, 1.28)
+        crystal = strip_row(alpha(b64s[0]), "crys", 1)
         parts = rp._identity_parts(bre.LOREM_OWNER, cfg, theme, ge, glyph_defs, bre.LOREM_RIBBONS)
         for act in (1, 2, 3):
-            row = int(strips["hold_rows"][f"p{act}"])
-            x0 = float(strips["hold_row_x0s"][str(row)])
-            tile = holds_im.crop((0, row * (th + pad), holds_im.width, row * (th + pad) + th))
-            scale = th / 174.0
-            mask = opaque_cells(tile.getchannel("A").tobytes(), tile.width, tile.height, x0, 0.0, tile.width / scale, 174.0, 626, 174)
+            layers = [(key, strip_row(holds, "hold", row), strips["hold_row_x0s"][str(row)], strips["hold_w"])
+                      for key, row in strips["hold_rows"].items() if key.startswith(f"p{act}")]
+            layers.append(("static", alpha(strips["static_holds_b64"][str(act)]),
+                           strips["static_hold_x0s"][str(act)], strips["hold_w"]))
             if act == 2:
-                ct = crys_im.crop((0, th + pad, crys_im.width, 2 * th + pad))
-                cmask = opaque_cells(ct.getchannel("A").tobytes(), ct.width, ct.height, float(strips["crys_x0"]), 0.0, ct.width / scale, 174.0, 626, 174)
-                mask = bytearray(m or c for m, c in zip(mask, cmask))
-            self.assertGreater(sum(mask), 500, f"lite Act {act}: character mask decoded empty")
-            for kind, box in self._docked_boxes(parts, act):
-                self.assertFalse(touches(mask, box, 626), f"626x174 Act {act}: ink block {kind} {box} overlaps the character alpha")
+                layers.append(("crystal", crystal, strips["crys_x0"], strips["crys_w"]))
+            for key, tile, x0, width in layers:
+                bounds = tile.getbbox()
+                self.assertIsNotNone(bounds, f"empty Act {act} {key}")
+                assert bounds is not None
+                self.assertGreater(bounds[1], 0, f"clipped Act {act} {key}")
+                self.assertLess(bounds[1] * 142 / tile.height, 42, f"Act {act} {key} stays below the roof")
+                if key != "crystal":
+                    self.assertAlmostEqual(bounds[3] * 142 / tile.height, 136, delta=1)
+                    if act == 1:
+                        self.assertGreater(x0 + bounds[2] * width / tile.width, 556)
+                    if act == 2:
+                        self.assertLess(x0 + bounds[0] * width / tile.width, 18)
+                # Include both extrema of the floating stars' travel in a single crop.
+                bob = 3 if key == "crystal" else 0
+                for kind, (l, t, r, b) in self._docked_boxes(parts, act):
+                    crop = (math.floor((l - x0) * tile.width / width), math.floor((t - bob) * tile.height / 142),
+                            math.ceil((r - x0) * tile.width / width), math.ceil((b + bob) * tile.height / 142))
+                    self.assertIsNone(tile.crop(crop).getbbox(), f"Act {act} {key} overlaps {kind} at {crop}")
 
     def test_http_json_retries_transient_tls_timeout_and_fails_fast_on_404(self) -> None:
         import io
@@ -1170,7 +1222,7 @@ class RenderProfileTests(unittest.TestCase):
         s_root = ET.fromstring(s_txt)
         self.assertEqual(p_root.attrib["viewBox"], "0 0 1040 430")
         self.assertEqual(sig_root.attrib["viewBox"], "0 0 680 180")
-        self.assertEqual(s_root.attrib["viewBox"], "0 0 626 174")
+        self.assertEqual(s_root.attrib["viewBox"], "0 0 626 142")
         self.assertIn("lorem-ipsum // GitHub Profile", p_txt)
         self.assertIn("lorem-ipsum // GitHub Signature", sig_txt)
         self.assertIn("lorem-ipsum // GitHub Identity Signature", s_txt)

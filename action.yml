@@ -32,11 +32,11 @@ inputs:
     required: false
     default: ""
   identity_signature_output:
-    description: "Optional comma- or newline-separated <=200KB 626x174 2.5D pop-out evergreen identity signature output path(s) (.svg animated 3-act poster without `<image>` tags or daily numbers, or .png / .webp)."
+    description: "Optional comma- or newline-separated <=200KB 626x142 2.5D pop-out evergreen identity signature output path(s) (.svg animated 3-act poster without `<image>` tags or daily numbers, or .png / .webp)."
     required: false
     default: ""
   identity_signature_dark_output:
-    description: "Optional comma- or newline-separated always-dark <=200KB 626x174 2.5D evergreen identity signature output path(s) (.svg, .png, or .webp)."
+    description: "Optional comma- or newline-separated always-dark <=200KB 626x142 2.5D evergreen identity signature output path(s) (.svg, .png, or .webp)."
     required: false
     default: ""
   signature_theme:
