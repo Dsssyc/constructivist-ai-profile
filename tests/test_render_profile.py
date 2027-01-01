@@ -2,10 +2,13 @@
 """Unit & boundary verification suite for Constructivist AI Profile generator."""
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import io
 import json
 import math
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -91,6 +94,47 @@ def sample_stats(owner: str = "ada-lovelace") -> dict:
     }
 
 
+def keyframe_tracks(css: str) -> dict[str, str]:
+    return dict(re.findall(r"@keyframes\s+([\w-]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}", css))
+
+
+def webp_coverage(data: bytes) -> tuple[int, int, tuple[int, int, int, int]]:
+    """Measure the outer edges of every nonzero alpha sample, even without Pillow."""
+    try:
+        from PIL import Image
+    except ImportError:
+        pgm = subprocess.check_output(["dwebp", "-quiet", "-alpha", "-o", "-", "--", "-"], input=data)
+        magic, size, level, alpha = pgm.split(b"\n", 3)
+        w, h = map(int, size.split())
+        assert magic == b"P5" and level == b"255" and len(alpha) == w * h
+        rows = [(i, row) for i in range(h) if (row := alpha[i * w:(i + 1) * w]).strip(b"\0")]
+        left = w - max(len(row.lstrip(b"\0")) for _, row in rows)
+        right = max(len(row.rstrip(b"\0")) for _, row in rows)
+        return w, h, (left, rows[0][0], right, rows[-1][0] + 1)
+    with Image.open(io.BytesIO(data)) as im:
+        bounds = im.getchannel("A").getbbox()
+        assert bounds, "empty WebP layer"
+        return im.width, im.height, bounds
+
+
+def travel_range(stops: list[tuple[float, float]], start: float, end: float) -> tuple[float, float]:
+    """Each sigTravel segment is monotone. Include both exposure edges and every interior knot."""
+    def position(t: float) -> float:
+        (a, x), (b, y) = next(pair for pair in zip(stops, stops[1:]) if pair[0][0] <= t <= pair[1][0])
+        # Invert the serialized cubic-bezier(.33333,0,.66667,1), including its rounded x controls.
+        lo, hi = 0., 1.
+        for _ in range(25):
+            u = (lo + hi) / 2
+            if 3 * u * (1 - u) * ((1 - u) * .33333 + u * .66667) + u ** 3 < (t - a) / (b - a):
+                lo = u
+            else:
+                hi = u
+        return x + (y - x) * u * u * (3 - 2 * u)
+
+    values = [position(start), position(end), *(v for t, v in stops if start < t < end)]
+    return min(values), max(values)
+
+
 class RenderProfileTests(unittest.TestCase):
     def test_excludes_profile_repo_and_validates_xml(self) -> None:
         st = sample_stats("ada-lovelace")
@@ -128,9 +172,9 @@ class RenderProfileTests(unittest.TestCase):
         self.assertNotIn("01 · GEMINI", anim_svg)
         self.assertNotIn("CAM 0", anim_svg)
         self.assertNotIn("OPERATOR", anim_svg)
-        self.assertLess(len(anim_svg.encode("utf-8")), 750_000)
-        # Full-card 2.5D geometry: inner frame x=14..666 y=18..178.5, pop-out clip 0..680 x 0..178.5.
-        self.assertIn('<rect x="14.0" y="18.0" width="652.0" height="160.5" rx="3"/>', anim_svg)
+        self.assertLess(len(anim_svg.encode("utf-8")), 950 * 1024)
+        # Only the lower edge of the pop-out clip coincides with the card.
+        self.assertIn('<rect x="24" y="20" width="586" height="158.5" rx="3"/>', anim_svg)
         self.assertIn('<clipPath id="sigPopClip"><rect x="0" y="0" width="680" height="178.5"/></clipPath>', anim_svg)
         self.assertNotIn("sigStageClip", anim_svg)
         self.assertNotIn("sigD1", anim_svg, "legacy right-bay drawer slide must be removed")
@@ -147,10 +191,7 @@ class RenderProfileTests(unittest.TestCase):
         top_css_stage = style_els[0].text or ""
         boot_css_stage = style_els[-1].text or ""
         self.assertNotIn("animation:", top_css_stage)
-        kf_tracks = {
-            m.group(1): m.group(2)
-            for m in re.finditer(r"@keyframes\s+([A-Za-z0-9_-]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}", top_css_stage)
-        }
+        kf_tracks = keyframe_tracks(top_css_stage)
         # A pose swap must neither double-expose the character nor leave a blank frame.
         events = {}
         for nm, track in kf_tracks.items():
@@ -206,9 +247,9 @@ class RenderProfileTests(unittest.TestCase):
         card_cls = [el.get("class") or "" for el in groups[0].iter(g_tag)]
         self.assertFalse(any(c.startswith("h") for c in card_cls), "header ink must leave the card clip")
         self.assertEqual(sum(c.startswith("b") for c in card_cls), 42, "all 42 modular data blocks stay inside the card clip")
-        # Act I stage divider sits +14 px right of the narrowed data bay (x=26..398).
-        self.assertIn('<polygon points="434,18 440,18 418,178.5 412,178.5" fill="' + rp.THEMES["01_gemini"].accent + '"/>', anim_svg)
-        self.assertIn('<polygon points="438,18 666,18 666,178.5 416,178.5"', anim_svg)
+        # The first stage shares its outer edge with the inset frame.
+        self.assertIn('<polygon points="386,20 392,20 370,178.5 364,178.5" fill="' + rp.THEMES["01_gemini"].accent + '"/>', anim_svg)
+        self.assertIn('<polygon points="390,20 610,20 610,178.5 368,178.5"', anim_svg)
         # Act I data blocks visible/rest at cycle start/end; Act II/III hidden at loop seam.
         for i in range(0, 19):
             tr = kf_tracks[f"b{i}"]
@@ -334,7 +375,7 @@ class RenderProfileTests(unittest.TestCase):
             lite = rp._identity_parts("any-user", cfg, theme, ge, {}, cfg.ribbons)
             daily, _, _ = rp._sig_build_header("any-user", cfg, theme, ge, {}, cfg.ribbons,
                                               theme.ink_primary, theme.ink_secondary, theme.ink_muted)
-            for parts, centre in ((lite, 248), (daily, 340)):
+            for parts, centre in ((lite, 248), (daily, 317)):
                 sides = [p.x + p.dock3 < centre for p in parts if p.kind == "g"]
                 self.assertEqual(sides, [True] * 4 + [False] * 2)
 
@@ -696,7 +737,6 @@ class RenderProfileTests(unittest.TestCase):
                     self.assertLess(a, b, f"{label}/{kf_name}: non-increasing or duplicate keyframe stops {a}% -> {b}%")
 
     def test_signature_boot_skew_and_jelly_in_chrome(self) -> None:
-        import subprocess
         import time
 
         browser = rp._find_headless_browser()
@@ -774,14 +814,11 @@ class RenderProfileTests(unittest.TestCase):
                         self.assertTrue(1.07 <= bounce[0] / rest[0] <= 1.09)
                         self.assertTrue(.94 <= bounce[1] / rest[1] <= .95)
                     else:
-                        self.assertAlmostEqual(impact[0], .88, delta=.01)
-                        self.assertAlmostEqual(bounce[0], 1.03, delta=.01)
-                        self.assertAlmostEqual(rest[0], .95, delta=.01)
+                        self.assertLess(rest[0], 1)
+                        self.assertAlmostEqual(impact[0] / rest[0], .926, delta=.01)
+                        self.assertAlmostEqual(bounce[0] / rest[0], 1.084, delta=.01)
 
     def test_identity_signature_dateless_compact_and_offline(self) -> None:
-        import base64
-        import subprocess
-
         # Keep both the outer SVG and the CSS stage inside the direct-upload subset.
         discourse_allowed_svg_tags = {
             "circle", "clipPath", "defs", "ellipse", "g", "line", "path", "polygon",
@@ -1092,7 +1129,7 @@ class RenderProfileTests(unittest.TestCase):
             ribbons = rp.derive_ribbons(cfg, st, ge)
             parts, _, _ = rp._sig_build_header(owner, cfg, theme, ge, glyph_defs, ribbons, "var(--sc-ink1)", "var(--sc-ink2)", "var(--sc-muted)")
             with self.subTest(owner=owner):
-                for act, limits in ((1, (26.0, 22.0, rp._SIG_BAY1[1], 56.0)), (2, (306.0, 22.0, 652.0, 56.0))):
+                for act, limits in ((1, (36, 22, 354, 56)), (2, (314, 22, 598, 56))):
                     boxes = self._docked_boxes(parts, act)
                     self._assert_boxes_inside(boxes, limits, f"Act {act}")
                     self._assert_boxes_disjoint(boxes, f"Act {act}")
@@ -1115,7 +1152,12 @@ class RenderProfileTests(unittest.TestCase):
                 # Dense flight: every matrix stop of every header block stays inside the pop-out skyline.
                 svg = rp.build_signature_svg(owner, "01_gemini", st, sync, cfg)
                 self._assert_flight_inside(svg, parts, rp._SIG_POP_BOUNDS, owner, track_of=lambda p, i: f"h{i}")
-                # Act I data blocks keep >= 10 px clear of the slanted purple divider (x = 434 - 22 * (y - 18) / 160.5).
+                for pulse in self._landing_scales(svg):
+                    landing = self._docked_boxes(parts, 3, pulse)
+                    self._assert_boxes_disjoint(landing, f"Act III landing {pulse}")
+                    for _, (left, _, right, _) in landing:
+                        self.assertTrue(34 <= left < right <= 164 or 470 <= left < right <= 598)
+                # The entire depth of each module clears the slanted divider.
                 blocks = [b for b in rp._sig_build_data_blocks(
                     owner, st, sync, theme, ge, glyph_defs, "var(--sc-bg)", "var(--sc-alt)", "var(--sc-ink1)", "var(--sc-ink2)",
                     "var(--sc-muted)", "var(--sc-lv1)", "var(--sc-strip-bg)", "var(--sc-strip-fg)", "var(--sc-streak-fg)",
@@ -1123,11 +1165,8 @@ class RenderProfileTests(unittest.TestCase):
                 self.assertEqual(len(blocks), 19)
                 for b in blocks:
                     self.assertLessEqual(b.x1, rp._SIG_BAY1[1] + 1e-6, f"{b.side} block right edge {b.x1}")
-                    divider_left = 434.0 - 22.0 * (b.y1 - 18.0) / 160.5
+                    divider_left = 386 - 22 * (b.y1 - 20) / 158.5
                     self.assertGreaterEqual(divider_left - b.x1, 10.0, f"Act I block x1={b.x1} y1={b.y1} only {divider_left - b.x1:.1f}px before the divider")
-                # Resting Act I data never crosses the character silhouette (x >= 431.6) nor the wing corridors.
-                for b in blocks:
-                    self.assertLessEqual(b.x1, rp._SIG_BAY1[1])
 
     def test_identity_signature_docks_margins_and_flight_bounds(self) -> None:
         import build_readme_examples as bre
@@ -1201,63 +1240,131 @@ class RenderProfileTests(unittest.TestCase):
                     self.assertAlmostEqual(y + oy, 0)
                     self.assertEqual((-ox, -oy), (round(part.x, 1), round(part.y, 1)))
 
+    def test_signature_showcase_retina_density(self) -> None:
+        root = ET.parse(REPO_ROOT / "examples/01_gemini_signature.svg")
+        images = root.findall(".//{*}image")
+        self.assertEqual(len(images), 48)
+        for image in images:
+            key = image.attrib["id"]
+            with self.subTest(key=key):
+                w, h, _ = webp_coverage(base64.b64decode(image.attrib["href"].split(",")[1]))
+                density = min(w / float(image.attrib["width"]), h / float(image.attrib["height"]))
+                self.assertGreaterEqual(density, 1.02 if key.startswith("sig_sv") else 1.35)
+
+    def test_signature_popout_clears_canvas_for_whole_exposure(self) -> None:
+        import build_readme_examples as bre
+
+        raw = rp.build_signature_svg(bre.LOREM_OWNER, "01_gemini", bre.lorem_ipsum_stats(),
+                                     bre.LOREM_SYNC_DATE, bre.lorem_ipsum_config(quality=100))
+        example = (REPO_ROOT / "examples/01_gemini_signature.svg").read_text(encoding="utf-8")
+        holds = {"s1", "s2_body", "s2_crystal", "s3"}
+        idles = {f"s{act}_i{i}" for act, count in enumerate((2, 3, 3), 1) for i in range(count)}
+        cels = {f"sv{act}_{j:02d}" for act in (1, 2, 3) for j in range(12)}
+        for quality, svg in ((25, example), (100, raw)):
+            root = ET.fromstring(svg)
+            tracks = keyframe_tracks(root.findtext("{*}style") or "")
+            self.assertIn("sigTravel 13500ms cubic-bezier(.33333,0,.66667,1)", svg)
+            stops = re.findall(r"([\d.,%]+)\{([^}]+)\}", tracks["sigTravel"])
+            # CSS interpolates translate and transform independently.
+            def axis(pattern: str) -> list[tuple[float, float]]:
+                return [(float(pct), float(value[1])) for times, rule in stops if (value := re.search(pattern, rule))
+                        for pct in re.findall(r"([\d.]+)%", times)]
+
+            xs, ys = axis(r"translate:([-\d.]+)px"), axis(r"translateY\(([-\d.]+)px")
+            uses = {u.attrib["href"][5:]: u for u in root.findall('.//*[@class="sig-travel"]/{*}use')}
+            images = {im.attrib["id"][4:]: im for im in root.findall(".//{*}image")}
+            self.assertEqual(set(uses), cels)
+            self.assertEqual(set(images), holds | idles | cels)
+            for key, image in images.items():
+                with self.subTest(quality=quality, layer=key):
+                    data = base64.b64decode(image.attrib["href"].split(",")[1])
+                    w, h, (l, t, r, b) = webp_coverage(data)
+                    x, y, width, height = (float(image.attrib[k]) for k in ("x", "y", "width", "height"))
+                    if quality == 100:
+                        master = rp.CHARS_DIR / "01_gemini" / "sig_cels" / f"{key}.webp"
+                        self.assertTrue(data == master.read_bytes(), "raw tier re-encoded a master")
+                        self.assertGreater(min(l, t, w - r), 0, "silhouette already cut at bake time")
+                        self.assertGreaterEqual(min(w / width, h / height), 1.49 if key in cels else 1.94)
+                    left, top, right = x + l * width / w, y + t * height / h, x + r * width / w
+                    if key in cels:
+                        events = re.findall(r"([\d.]+)%\s*\{\s*visibility: (visible|hidden)", tracks["svis_" + key])
+                        start = next(float(p) for p, state in events if state == "visible")
+                        end = next((float(p) for p, state in events if state == "hidden" and float(p) > start), 100.)
+                        dx0, dx1 = travel_range(xs, start, end)
+                        dy0, _ = travel_range(ys, start, end)
+                        origin = uses[key].attrib
+                        left += float(origin["x"]) + dx0
+                        right += float(origin["x"]) + dx1
+                        top += float(origin["y"]) + dy0
+                        self.assertGreaterEqual(y + b * height / h + float(origin["y"]) + dy0, 178.5)
+                    elif key == "s2_crystal":
+                        left, top, right = left - 1, top - 4, right + 4
+                    else:
+                        self.assertLess(top, 20)
+                        if key.startswith("s1"):
+                            self.assertGreater(right, 610)
+                            self.assertLessEqual(right, 677.5)
+                        elif key.startswith("s2"):
+                            self.assertLess(left, 24)
+                            self.assertGreaterEqual(left, 2.5)
+                        else:
+                            self.assertAlmostEqual((left + right) / 2, 317, delta=2.5)
+                    # Even a single nonzero sample at either side or the roof fails.
+                    self.assertGreaterEqual(min(left, 680 - right, top), 2, (left, top, right))
+
+    def test_signature_header_and_all_data_blocks_clear_the_silhouette(self) -> None:
+        import build_readme_examples as bre
+
+        theme, ge = rp.THEMES["01_gemini"], rp.GlyphEngine(rp.ATLAS_PATH)
+        stats = bre.lorem_ipsum_stats()
+        sig_dir = rp.CHARS_DIR / "01_gemini" / "sig_cels"
+        meta = json.loads((sig_dir / "meta.json").read_text(encoding="utf-8"))
+        svg = (REPO_ROOT / "examples/01_gemini_signature.svg").read_text(encoding="utf-8")
+        layouts = [rp._sig_build_header(owner, cfg, theme, ge, {}, rp.derive_ribbons(cfg, stats, ge),
+                                        "var(--sc-ink1)", "var(--sc-ink2)", "var(--sc-muted)")[0]
+                   for owner, cfg in identity_cases()]
+        blocks = rp._sig_build_data_blocks(
+            bre.LOREM_OWNER, stats, bre.LOREM_SYNC_DATE, theme, ge, {}, "var(--sc-bg)", "var(--sc-alt)",
+            "var(--sc-ink1)", "var(--sc-ink2)", "var(--sc-muted)", "var(--sc-lv1)", "var(--sc-strip-bg)",
+            "var(--sc-strip-fg)", "var(--sc-streak-fg)",
+        )
+        self.assertEqual(len(blocks), 42)
+        for act in (1, 2, 3):
+            pulses = [(1., 1.), *self._landing_scales(svg)] if act == 3 else [(1., 1.)]
+            ink = [box for parts in layouts for pulse in pulses for _, box in self._docked_boxes(parts, act, pulse)]
+            for block in blocks:
+                if block.act != act:
+                    continue
+                left, right = {1: (36, 354), 2: (314, 598), 3: (34, 164) if block.side == "L" else (470, 598)}[act]
+                self.assertTrue(left <= block.x0 < block.x1 <= right)
+                ink.append((block.x0, block.y0, block.x1, block.y1))
+            for key, (x, y, width, height) in meta.items():
+                if not key.startswith(f"s{act}"):
+                    continue
+                w, h, (l, t, r, b) = webp_coverage((sig_dir / f"{key}.webp").read_bytes())
+                # Even the full alpha bounding box must clear every block, including
+                # both extrema of the independent crystal's float.
+                x0, x1 = x + l * width / w, x + r * width / w
+                y0, y1 = y + t * height / h, y + b * height / h
+                if key == "s2_crystal":
+                    x0, x1, y0, y1 = x0 - 1, x1 + 4, y0 - 4, y1 + 1
+                for left, top, right, bottom in ink:
+                    self.assertTrue(x1 <= left or right <= x0 or y1 <= top or bottom <= y0,
+                                    f"{key} overlaps ink at {(left, top, right, bottom)}")
+
     def test_character_alpha_masks_never_touch_resting_ink(self) -> None:
         try:
             from PIL import Image
         except ImportError:
             self.skipTest("Optional Pillow dependency not installed (alpha-mask audit needs WebP decoding)")
 
-        import base64
-        import io
-
-        def opaque_cells(alpha: bytes, w: int, h: int, x: float, y: float, bw: float, bh: float, W: int, H: int) -> bytearray:
-            """Nearest-sample a WebP alpha plane placed at (x, y, bw, bh) onto the W x H CSS grid."""
-            cells = bytearray(W * H)
-            sx, sy = w / bw, h / bh
-            for cy in range(max(0, int(math.floor(y))), min(H, int(math.ceil(y + bh)))):
-                py = min(h - 1, max(0, int((cy + 0.5 - y) * sy)))
-                row = py * w
-                for cx in range(max(0, int(math.floor(x))), min(W, int(math.ceil(x + bw)))):
-                    if alpha[row + min(w - 1, max(0, int((cx + 0.5 - x) * sx)))] > 24:
-                        cells[cy * W + cx] = 1
-            return cells
-
-        def touches(mask: bytearray, box: tuple[float, float, float, float], W: int) -> bool:
-            for cy in range(max(0, int(math.floor(box[1]))), min(len(mask) // W, int(math.ceil(box[3])))):
-                if any(mask[cy * W + cx] for cx in range(max(0, int(math.floor(box[0]))), min(W, int(math.ceil(box[2]))))):
-                    return True
-            return False
-
-        import math
         import build_readme_examples as bre
 
         theme = rp.THEMES["01_gemini"]
         ge = rp.GlyphEngine(rp.ATLAS_PATH)
-        glyph_defs: dict[str, str] = {}
         st = bre.lorem_ipsum_stats()
         cfg = bre.lorem_ipsum_config()
         sig_dir = rp.CHARS_DIR / "01_gemini" / "sig_cels"
-        sig_meta = json.loads((sig_dir / "meta.json").read_text(encoding="utf-8"))
-        header, _, _ = rp._sig_build_header(bre.LOREM_OWNER, cfg, theme, ge, glyph_defs, bre.LOREM_RIBBONS, "var(--sc-ink1)", "var(--sc-ink2)", "var(--sc-muted)")
-        blocks = rp._sig_build_data_blocks(
-            bre.LOREM_OWNER, st, bre.LOREM_SYNC_DATE, theme, ge, glyph_defs, "var(--sc-bg)", "var(--sc-alt)", "var(--sc-ink1)", "var(--sc-ink2)",
-            "var(--sc-muted)", "var(--sc-lv1)", "var(--sc-strip-bg)", "var(--sc-strip-fg)", "var(--sc-streak-fg)",
-        )
-        for act in (1, 2, 3):
-            mask = bytearray(680 * 180)
-            for key in sig_meta:
-                if key == f"s{act}" or key.startswith(f"s{act}_"):
-                    im = Image.open(sig_dir / f"{key}.webp").convert("RGBA")
-                    x, y, w, h = sig_meta[key]
-                    cells = opaque_cells(im.getchannel("A").tobytes(), im.width, im.height, x, y, w, h, 680, 180)
-                    mask = bytearray(m or c for m, c in zip(mask, cells))
-            self.assertGreater(sum(mask), 500, f"680x180 Act {act}: character mask decoded empty")
-            for kind, box in self._docked_boxes(header, act):
-                self.assertFalse(touches(mask, box, 680), f"680x180 Act {act}: header block {kind} {box} overlaps the character alpha")
-            for b in blocks:
-                if b.act == act:
-                    self.assertFalse(touches(mask, (b.x0, b.y0, b.x1, b.y1), 680), f"680x180 Act {act}: data block {(b.x0, b.y0, b.x1, b.y1)} overlaps the character alpha")
-
         # Audit the actual WebP rows at their native resolution, including the
         # independent crystal strip, both breeze poses and the static composites.
         svg = rp.build_identity_signature_svg(bre.LOREM_OWNER, "01_gemini", cfg, stats=st)
@@ -1322,8 +1429,6 @@ class RenderProfileTests(unittest.TestCase):
             from PIL import Image
         except ImportError:
             self.skipTest("NumPy and Pillow required to audit the embedded WebP colors")
-        import base64
-        import io
 
         def decode(data: str):
             return np.asarray(Image.open(io.BytesIO(base64.b64decode(data))).convert("RGBA"), dtype=np.int16)
@@ -1371,7 +1476,6 @@ class RenderProfileTests(unittest.TestCase):
         np.testing.assert_array_equal(pixels[0, 4:], original[0, 4:])
 
     def test_http_json_retries_transient_tls_timeout_and_fails_fast_on_404(self) -> None:
-        import io
         import unittest.mock as mock
         import urllib.error
 
@@ -1462,7 +1566,7 @@ class RenderProfileTests(unittest.TestCase):
         s_bytes = s_svg_path.read_bytes()
         self.assertLessEqual(len(p_bytes), 2_200_000)
         self.assertGreater(len(p_bytes), 1_000_000)
-        self.assertLessEqual(len(sig_bytes), 500_000)
+        self.assertLessEqual(len(sig_bytes), 720 * 1024)
         self.assertGreater(len(sig_bytes), 200_000)
         self.assertLessEqual(len(s_bytes), 197_500)
 
