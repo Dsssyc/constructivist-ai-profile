@@ -87,13 +87,25 @@ def _banner_raster_params(quality: int) -> tuple[float, int, int, float, int, in
 
 def _sig_raster_params(quality: int) -> tuple[float, int, int, float, int, int]:
     """Return (hold_density, hold_q, hold_alpha_q, cel_density, cel_q, cel_alpha_q) for 680x180 signature."""
-    hd = _lerp_knots(quality, ((20, 0.82), (25, 0.92), (50, 1.14), (99, 1.35)))
-    hq = round(_lerp_knots(quality, ((20, 60.0), (25, 64.0), (50, 74.0), (99, 84.0))))
-    haq = round(_lerp_knots(quality, ((20, 72.0), (25, 76.0), (50, 86.0), (99, 94.0))))
-    cd = _lerp_knots(quality, ((20, 0.56), (25, 0.64), (50, 0.78), (99, 0.87)))
-    cq = round(_lerp_knots(quality, ((20, 44.0), (25, 48.0), (50, 56.0), (99, 64.0))))
-    caq = round(_lerp_knots(quality, ((20, 58.0), (25, 62.0), (50, 68.0), (99, 76.0))))
+    hd = _lerp_knots(quality, ((20, 1.28), (25, 1.38), (50, 1.62), (99, 1.93)))
+    hq = round(_lerp_knots(quality, ((20, 72), (25, 76), (50, 80), (99, 86))))
+    haq = round(_lerp_knots(quality, ((20, 84), (25, 88), (50, 90), (99, 94))))
+    cd = _lerp_knots(quality, ((20, 0.96), (25, 1.06), (50, 1.25), (99, 1.48)))
+    cq = round(_lerp_knots(quality, ((20, 58), (25, 64), (50, 70), (99, 78))))
+    caq = round(_lerp_knots(quality, ((20, 72), (25, 78), (50, 82), (99, 90))))
     return hd, hq, haq, cd, cq, caq
+
+
+@functools.lru_cache
+def _sig_alpha_table(alpha_q: int) -> bytes:
+    """Remove Lanczos ripples at both ends and keep antialiasing on the outline."""
+    # Short exposures at compact tiers need fewer coverage levels than stills.
+    # Keep the colour plane at full precision, particularly around eyes and hair.
+    steps = 7 if alpha_q <= 78 else 15 if alpha_q <= 90 else 63
+    edge = 16
+    span = 255 - 2 * edge
+    coverage = (max(0, min(span, a - edge)) / span for a in range(256))
+    return bytes(round(255 * round(steps * value) / steps) for value in coverage)
 
 
 @functools.lru_cache(maxsize=512)
@@ -104,12 +116,13 @@ def _cached_webp_b64(
     target_h: int,
     q: int,
     alpha_q: int,
-    resample: str,
 ) -> str:
     del mtime_ns  # Cache invalidation key when pre-baked assets are rebuilt
     src_p = Path(resolved_path)
     if target_w <= 0 or target_h <= 0:
         return base64.b64encode(src_p.read_bytes()).decode("ascii")
+    alpha_table = _sig_alpha_table(alpha_q) if src_p.parent.name == "sig_cels" else None
+    method = 6 if alpha_table else 4
     try:
         from PIL import Image
     except ImportError:
@@ -119,45 +132,33 @@ def _cached_webp_b64(
             rgba = im.convert("RGBA")
             tw = min(rgba.width, max(1, target_w))
             th = min(rgba.height, max(1, target_h))
-            resized = rgba if (tw == rgba.width and th == rgba.height) else rgba.resize((tw, th), Image.Resampling[resample])
+            if (tw, th) != rgba.size:
+                rgba = rgba.convert("RGBa").resize((tw, th), Image.Resampling.LANCZOS).convert("RGBA")
+            if alpha_table:
+                rgba.putalpha(rgba.getchannel("A").point(alpha_table))
             buf = io.BytesIO()
-            resized.save(buf, format="WEBP", quality=q, alpha_quality=alpha_q, method=4)
+            rgba.save(buf, format="WEBP", quality=q, alpha_quality=alpha_q, method=method)
         return base64.b64encode(buf.getvalue()).decode("ascii")
     cwebp = shutil.which("cwebp")
     if cwebp is None:
         raise RuntimeError("Pillow (`pip install pillow`) or `cwebp` CLI is required when quality < 100")
-    with tempfile.TemporaryDirectory() as td:
-        dst_p = Path(td) / "out.webp"
-        subprocess.run(
-            [
-                cwebp,
-                "-quiet",
-                "-resize",
-                str(max(1, target_w)),
-                str(max(1, target_h)),
-                "-q",
-                str(q),
-                "-alpha_q",
-                str(alpha_q),
-                "-af",
-                "-sns",
-                "85",
-                "-f",
-                "25",
-                "-sharp_yuv",
-                "-m",
-                "4",
-                str(src_p),
-                "-o",
-                str(dst_p),
-            ],
-            check=True,
-        )
-        return base64.b64encode(dst_p.read_bytes()).decode("ascii")
+    size = [str(target_w), str(target_h)]
+    args = [cwebp, "-quiet", "-q", str(q), "-alpha_q", str(alpha_q),
+            "-af", "-sns", "85", "-f", "25", "-sharp_yuv", "-m", str(method), "-o", "-"]
+    # WebP tools can pass the resized RGBA plane directly as a PAM stream.
+    pam = None
+    if alpha_table and (decoder := shutil.which("dwebp")):
+        pam = bytearray(subprocess.check_output([decoder, "-quiet", "-pam", "-resize", *size, str(src_p), "-o", "-"]))
+        start = pam.index(b"ENDHDR\n") + len(b"ENDHDR\n") + 3
+        pam[start::4] = pam[start::4].translate(alpha_table)
+        args.extend(["--", "-"])
+    else:
+        args.extend(["-resize", *size, str(src_p)])
+    return base64.b64encode(subprocess.check_output(args, input=pam)).decode("ascii")
 
 
 def _encode_webp_batch(
-    jobs: list[tuple[str, Path, int, int, int, int]], *, resample: str = "LANCZOS",
+    jobs: list[tuple[str, Path, int, int, int, int]],
 ) -> dict[str, str]:
     """Encode `(key, path, tw, th, q, alpha_q)` items in parallel threads using `_cached_webp_b64`."""
     from concurrent.futures import ThreadPoolExecutor
@@ -166,7 +167,7 @@ def _encode_webp_batch(
         k, p, tw, th, q, aq = item
         rp_s = str(p.resolve())
         mt = p.stat().st_mtime_ns
-        return k, _cached_webp_b64(rp_s, mt, tw, th, q, aq, resample)
+        return k, _cached_webp_b64(rp_s, mt, tw, th, q, aq)
 
     if len(jobs) <= 2:
         return dict(_one(it) for it in jobs)
@@ -2457,20 +2458,18 @@ def _signature_theme_vars(theme: ThemeSpec) -> tuple[str, str]:
 
 # ==================== 680x180 Full-Card Particles, Capsule Field & Modular Blocks ====================
 
-# Persistent top-bar layout (user units). The wordmark and its ribbon words dock on the Act I
-# left bay, slide one bay right for Act II, and split into the Act III wings (x=24..186 / 494..656).
-# Every wing holds one wordmark half + a >=10 px breathing gap + one ribbon group per row, so the
-# wordmark halves are capped at `_SIG_WM_MAX_HALF` and the type scales to fit the tightest group.
-_SIG_WM_X0, _SIG_WM_BASE = 26.0, 48.5
+# Allow room beyond the frame for the hair, tail and upraised fingers.
+_SIG_CARD_RECT = 'x="24" y="20" width="586" height="158.5" rx="3"'
+_SIG_BAY1 = (36.0, 354.0)
+_SIG_BAY2 = (314.0, 598.0)
+_SIG_WINGS = ((34.0, 164.0), (470.0, 598.0))
+_SIG_WM_X0, _SIG_WM_BASE = _SIG_BAY1[0], 49.5
 _SIG_WM_MAX_HALF = 56.0
 _SIG_WING_GAP = 10.0
-_SIG_WINGS = ((24.0, 186.0), (494.0, 656.0))
-_SIG_DOCK2 = 280.0
-# Ink flight limits inside `sigPopClip` (0..680 x 0..178.5): the top leaves room for the spark debris
-# that rides each block, so nothing is ever cut by the canvas edge.
+_SIG_DOCK2 = _SIG_BAY2[0] - _SIG_WM_X0
+_SIG_REBOUND_X = 1.084
+# Leave room for the sparks that travel with the letters.
 _SIG_POP_BOUNDS = (3.0, 8.0, 677.0, 170.0)
-# Act I left data bay; its right edge keeps >= 10 px clear of the slanted stage divider at every row.
-_SIG_BAY1 = (26.0, 398.0)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2628,7 +2627,6 @@ def _ribbon_parts(
     size: float,
     marker_height: float,
     row_width: float = math.inf,
-    wing_widths: tuple[float, float] = (math.inf, math.inf),
     max_words: int = 12,
 ) -> Iterator[tuple[int, _InkGroup]]:
     """Fit each joined line at its reading size. Keep a separate pivot for each slash and word."""
@@ -2647,7 +2645,7 @@ def _ribbon_parts(
             units = sum(bounds[phrase][2] - bounds[phrase][0] for phrase in group)
             return 100 * available / max(1, units)
 
-        size_x = min(size, fit(phrases, row_width), *(fit(g, w) for g, w in zip(groups, wing_widths)))
+        size_x = min(size, fit(phrases, row_width))
         x = left
         cy = centers[row]
         y = cy - marker_height / 2
@@ -2700,8 +2698,7 @@ def _sig_build_header(
     wmr_display = 0.0
     cursor_w = 0.0
 
-    def add(kind: str, x0: float, y0: float, x1: float, y1: float, svg: str, dock3: float) -> None:
-        parts.append(_SigHeaderPart(kind, (x0, y0, x1, y1), _SIG_DOCK2, round(dock3, 2), svg, (.95, 1.02)))
+    marks: tuple[_InkGroup, _InkGroup] = ([], [])
 
     if cfg.wordmark_svg_content:
         fragment = cfg.wordmark_svg_content
@@ -2731,7 +2728,7 @@ def _sig_build_header(
             ty = 37.0 - 0.5 * (gy0 + gy1) * scale
             wml_display = (right - gx0) * scale
             wmr_display = (gx1 - right) * scale
-            for start, stop, side in ((0, cut, "L"), (cut, len(glyphs), "R")):
+            for start, stop, side in ((0, cut, 0), (cut, len(glyphs), 1)):
                 step = 1 if len(glyphs) <= 8 else math.ceil((stop - start) / 4)
                 for j in range(start, stop, max(1, step)):
                     group = glyphs[j:min(j + step, stop)]
@@ -2739,10 +2736,10 @@ def _sig_build_header(
                     bx1 = tx + group[-1][1] * scale
                     by0 = ty + min(g[2] for g in group) * scale
                     by1 = ty + max(g[3] for g in group) * scale
-                    dx3 = _SIG_WINGS[0][0] - _SIG_WM_X0 if side == "L" else _SIG_WINGS[1][0] - (tx + right * scale)
-                    add("g", bx0, by0, bx1, by1, f'<g transform="translate({tx:g} {ty:g}) scale({scale:g})">{"".join(g[4] for g in group)}</g>', dx3)
+                    svg = f'<g transform="translate({tx:g} {ty:g}) scale({scale:g})">{"".join(g[4] for g in group)}</g>'
+                    marks[side].append(((bx0, by0, bx1, by1), svg))
 
-    if not parts:
+    if not any(marks):
         face = "archivo" if len(owner) <= 12 else "bebas"
         label = owner if face == "archivo" else owner.upper()
         tracking = -.02 if face == "archivo" else .02
@@ -2759,7 +2756,6 @@ def _sig_build_header(
             (max_wm_total - 2.0) / max(1.0, bw0 + bw1),
             max_wm_half / max(1.0, max(bw0, bw1)),
         )
-        sx = max(0.08, sx)
         size = sx * 100.0
         size_y = base_size
         if len(label) <= 12:
@@ -2777,7 +2773,6 @@ def _sig_build_header(
             lo, top, hi, bottom = bounds[side]
             if not chunks:
                 continue
-            dx3 = _SIG_WINGS[0][0] - _SIG_WM_X0 if side == 0 else _SIG_WINGS[1][0] - x
             advance = 0.0
             for ci, chunk in enumerate(chunks):
                 _, (bx, _, _, _), adv = ge.measure_and_build(chunk, face, tracking)
@@ -2785,13 +2780,16 @@ def _sig_build_header(
                 svg, w = ge.text_use_g(chunk, px, _SIG_WM_BASE, size, c_ink1, glyph_defs, face, tracking, height_px=size_y)
                 advance += adv
                 x1 = px + w
+                y0 = _SIG_WM_BASE + top * size_y / 100.0
                 if side and ci == len(chunks) - 1:
                     # Accent cursor bar closes the wordmark; it is part of the last glyph block.
                     cursor_w = 8.0
                     bar = round(size_y * .74)
                     svg += f'<rect x="{x1 + 4:.1f}" y="{_SIG_WM_BASE - bar}" width="4" height="{bar}" fill="{theme.accent}"/>'
                     x1 += cursor_w
-                add("g", px, _SIG_WM_BASE + top * size_y / 100.0, x1, _SIG_WM_BASE + bottom * size_y / 100.0, svg, dx3)
+                    y0 = min(y0, _SIG_WM_BASE - bar)
+                box = (px, y0, x1, _SIG_WM_BASE + bottom * size_y / 100.0)
+                marks[side].append((box, svg))
             side_w = (hi - lo) * sx
             if side == 0:
                 wml_display = side_w
@@ -2799,17 +2797,42 @@ def _sig_build_header(
                 wmr_display = side_w + cursor_w
             x += side_w + 2.0
 
-    wing_starts = (_SIG_WINGS[0][0] + wml_display + _SIG_WING_GAP,
-                   _SIG_WINGS[1][0] + wmr_display + _SIG_WING_GAP)
-    for side, pieces in _ribbon_parts(
-        ge, glyph_defs, ribbons, theme, c_ink1,
-        left=_SIG_WM_X0 + wml_display + 2.0 + wmr_display + _SIG_WING_GAP,
-        wing_widths=(_SIG_WINGS[0][1] - 4 - wing_starts[0], _SIG_WINGS[1][1] - 4 - wing_starts[1]),
-        centers=(29.5, 44.0), size=12.0, marker_height=11.0,
-    ):
-        dx3 = wing_starts[side] - pieces[0][0][0]
+    # Set type for the narrower of the two joined docks first. At the split
+    # each half shares its own horizontal scale with both rows of ribbon ink.
+    ribbon_x = _SIG_WM_X0 + wml_display + 2.0 + wmr_display + _SIG_WING_GAP
+    rows = list(_ribbon_parts(
+        ge, glyph_defs, ribbons, theme, c_ink1, left=ribbon_x,
+        row_width=_SIG_BAY2[1] - _SIG_DOCK2 - ribbon_x,
+        centers=(30.5, 45.0), size=12.0, marker_height=11.0,
+    ))
+
+    def span(pieces: _InkGroup) -> float:
+        return pieces[-1][0][2] - pieces[0][0][0] if pieces else 0.
+
+    scales = []
+    for side, (lo, hi) in enumerate(_SIG_WINGS):
+        widest = max((span(group) for wing, group in rows if wing == side), default=0.)
+        scales.append(min(1., (hi - lo - _SIG_WING_GAP - 2) / max(1., span(marks[side]) + widest)))
+
+    def dock(kind: str, side: int, pieces: _InkGroup) -> None:
+        if not pieces:
+            return
+        scale = scales[side]
+        start = _SIG_WINGS[side][0] + 1
+        if kind == "r":
+            start += span(marks[side]) * scale + _SIG_WING_GAP
+        # Reserve the full rebound around each pivot, including inter-letter spaces.
+        sx = scale / _SIG_REBOUND_X
+        squish = round(sx, 3), round(min(1.06, 1 / math.sqrt(sx)), 3)
         for box, svg in pieces:
-            add("r", *box, svg, dx3)
+            cx = (box[0] + box[2]) / 2
+            dx = start + (cx - pieces[0][0][0]) * scale - cx
+            parts.append(_SigHeaderPart(kind, box, _SIG_DOCK2, round(dx, 2), svg, squish))
+
+    for side, group in enumerate(marks):
+        dock("g", side, group)
+    for side, group in rows:
+        dock("r", side, group)
 
     # Keep small highlights close to the passing edges of the letters and slashes.
     dust_shapes = ("M0-3 2 0 0 3-2 0Z", "M0-4 1-1 4 0 1 1 0 4-1 1-4 0-1-1Z", "M-3 1l2-3h4L2 1Z")
@@ -2850,12 +2873,14 @@ def _sig_build_data_blocks(
     def add(act: int, side: str, bx0: float, by0: float, bx1: float, by1: float, parts_svg: list[str]) -> None:
         blocks.append(_SigDataBlock(act, side, bx0, by0, bx1, by1, "".join(parts_svg)))
 
-    # ---------- Act I: left bay x=26..398 (19 blocks) ----------
+    # ---------- Act I: left bay (19 blocks) ----------
     bay1_x0, bay1_x1 = _SIG_BAY1
     grid, matrix_label, c1_s, c2_s, c3_s = build_1y_cadence(stats, sync_date)
-    mx0, my0 = 29.0, 73.0
-    cw, ch, gx, gy = 5.5, 4.5, 1.4, 1.15
-    total_mw = len(grid) * cw + (len(grid) - 1) * gx
+    bay1_w = bay1_x1 - bay1_x0
+    mx0, my0 = bay1_x0 + 3, 73.0
+    cw, ch, gy = 4.6, 4.5, 1.15
+    total_mw = bay1_w - 6
+    gx = (total_mw - len(grid) * cw) / (len(grid) - 1)
     matrix_h = 7 * ch + 6 * gy
     g_title_l, _ = _sig_text(ge, glyph_defs, matrix_label, bay1_x0, 65.4, 9.8, c_ink1, "mono", 0.035)
     add(1, "L", bay1_x0, 57.4, 230.0, 67.2, [g_title_l])
@@ -2898,7 +2923,7 @@ def _sig_build_data_blocks(
                     continue
                 cy = my0 + row_i * (ch + gy)
                 if lv == 0:
-                    lvl_cmds[0].append(f"M{cx + 1.9:.1f} {cy + 1.4:.1f}h2v2h-2z")
+                    lvl_cmds[0].append(f"M{cx + (cw - 2) / 2:.1f} {cy + (ch - 2) / 2:.1f}h2v2h-2z")
                 else:
                     lvl_cmds[lv].append(f"M{cx:.1f} {cy:.1f}h{cw:.1f}v{ch:.1f}h-{cw:.1f}z")
         for lv, cmds in lvl_cmds.items():
@@ -2908,10 +2933,11 @@ def _sig_build_data_blocks(
         c0 = c1
 
     bar_y, bar_h = 122.5, 18.0
+    third = bay1_w / 3
     bar_specs = [
-        (26.0, 118.0, c_strip_bg, c1_s, c_strip_fg, "left", 0.02),
-        (144.0, 118.0, c_strip_bg, c2_s, c_streak_fg, "left", 0.02),
-        (262.0, bay1_x1 - 262.0, theme.accent, c3_s, "#F7F8FC", "center", 0.02),
+        (bay1_x0, third, c_strip_bg, c1_s, c_strip_fg, "left", 0.02),
+        (bay1_x0 + third, third, c_strip_bg, c2_s, c_streak_fg, "left", 0.02),
+        (bay1_x1 - third, third, theme.accent, c3_s, "#F7F8FC", "center", 0.02),
     ]
     for bx, bw, bfill, label_s, tfill, align, trk in bar_specs:
         if align == "center":
@@ -2923,13 +2949,16 @@ def _sig_build_data_blocks(
         ])
 
     foot_y_line, foot_base = 151.0, 166.2
-    ft_left, w_ft_l = _sig_text(ge, glyph_defs, f"GITHUB.COM/{owner.upper()}", bay1_x0, foot_base, 8.8, c_ink2, "mono", 0.03, max_w=180.0)
+    owner_label = f"GITHUB.COM/{owner.upper()}"
+    sync_label = sync_date.strftime("DAILY SYNC · UTC %Y.%m.%d")
     ft_right, w_ft_r = _sig_text(
-        ge, glyph_defs, sync_date.strftime("DAILY SYNC · UTC %Y.%m.%d"), bay1_x1 - 0.6, foot_base, 8.4, c_muted, "mono", 0.025,
-        align="right", max_w=bay1_x1 - bay1_x0 - 232.0,
+        ge, glyph_defs, sync_label, bay1_x1 - 0.6, foot_base, 8.4, c_muted, "mono", 0.025,
+        align="right", max_w=bay1_w * .46,
     )
-    ft_l_w = max(120.0, min(184.0, w_ft_l + 6.0))
-    ft_r_w = max(120.0, min(bay1_x1 - bay1_x0 - 232.0, w_ft_r + 6.0))
+    ft_r_w = max(120.0, w_ft_r + 6)
+    ft_left, w_ft_l = _sig_text(ge, glyph_defs, owner_label, bay1_x0, foot_base, 8.8, c_ink2, "mono", 0.03,
+                               max_w=bay1_w - ft_r_w - 18)
+    ft_l_w = max(120.0, w_ft_l + 6)
     add(1, "L", bay1_x0, foot_y_line, bay1_x0 + ft_l_w, 170.5, [
         f'<rect x="{bay1_x0:.1f}" y="{foot_y_line:.1f}" width="{ft_l_w:.1f}" height="1.2" fill="{c_ink1}"/>',
         ft_left,
@@ -2939,11 +2968,13 @@ def _sig_build_data_blocks(
         ft_right,
     ])
 
-    # ---------- Act II: right bay x=306..652 (2 title + 8 repo + 1 footer = 11 blocks) ----------
-    g2_title_l, _ = _sig_text(ge, glyph_defs, "FEATURED REPOSITORIES", 306.0, 65.2, 8.8, c_ink2, "mono", 0.045, max_w=240.0)
-    add(2, "R", 306.0, 57.0, 520.0, 67.0, [g2_title_l])
-    g2_title_r, _ = _sig_text(ge, glyph_defs, "IMPACT", 651.4, 65.2, 8.8, theme.accent, "mono", 0.045, align="right", max_w=90.0)
-    add(2, "R", 600.0, 57.0, 652.0, 67.0, [g2_title_r])
+    # ---------- Act II: right bay (2 title + 8 repo + 1 footer = 11 blocks) ----------
+    bay2_x0, bay2_x1 = _SIG_BAY2
+    tx2, rx2 = bay2_x0 + 7.6, bay2_x1 - .6
+    g2_title_l, _ = _sig_text(ge, glyph_defs, "FEATURED REPOSITORIES", bay2_x0, 65.2, 8.8, c_ink2, "mono", 0.045)
+    add(2, "R", bay2_x0, 57.0, bay2_x1 - 62, 67.0, [g2_title_l])
+    g2_title_r, _ = _sig_text(ge, glyph_defs, "IMPACT", rx2, 65.2, 8.8, theme.accent, "mono", 0.045, align="right")
+    add(2, "R", bay2_x1 - 52, 57.0, bay2_x1, 67.0, [g2_title_r])
 
     raw_repos = [
         r for r in (stats.get("top_repos") or [])
@@ -2952,8 +2983,6 @@ def _sig_build_data_blocks(
     while len(raw_repos) < 2:
         raw_repos.append({"name": "—", "stars": 0, "forks": 0, "pushed_at": "", "language": "—", "description": ""})
     max_stars = max(1, max(int(r.get("stars") or 0) for r in raw_repos))
-    bay2_x0 = 306.0
-    tx2, rx2 = 313.6, 651.4
     for idx, r in enumerate(raw_repos):
         y0 = 73.0 + idx * 35.0
         is_top = idx == 0
@@ -2980,7 +3009,7 @@ def _sig_build_data_blocks(
         meta_tag = f"{lang} · {pushed}"
         g_mt, w_mt = _sig_text(
             ge, glyph_defs, meta_tag, m_left - 7.5, y0 + 10.4, 7.5, c_muted, "mono", 0.015,
-            align="right", max_w=104.0,
+            align="right", max_w=min(98.0, m_left - tx2 - 88),
         )
         b_parts.append(g_mt)
         meta_left = m_left - 7.5 - w_mt
@@ -3018,15 +3047,17 @@ def _sig_build_data_blocks(
         ]
         add(2, "R", tx2, y0 + 26.2, rx2, y0 + 29.8, d_parts)
 
-    line_l, _ = _sig_text(ge, glyph_defs, f"GITHUB.COM/{owner.upper()}", 306.0, 165.6, 8.4, c_ink2, "mono", 0.03, max_w=168.0)
-    date2 = sync_date.strftime("DAILY SYNC · UTC %Y.%m.%d")
-    g_date2, _ = _sig_text(ge, glyph_defs, date2, 651.4, 165.6, 8.2, c_muted, "mono", 0.025, align="right", max_w=172.0)
-    add(2, "R", 306.0, 149.0, 652.0, 170.0, [
-        f'<rect x="306.0" y="149.0" width="345.4" height="1.2" fill="{c_ink1}"/>',
+    g_date2, date_width = _sig_text(ge, glyph_defs, sync_label, rx2, 165.6, 8.2, c_muted, "mono", 0.025,
+                                    align="right", max_w=(rx2 - bay2_x0) * .49)
+    line_l, _ = _sig_text(ge, glyph_defs, owner_label, bay2_x0, 165.6, 8.4, c_ink2, "mono", 0.03,
+                          max_w=rx2 - bay2_x0 - date_width - 10)
+    add(2, "R", bay2_x0, 149.0, bay2_x1, 170.0, [
+        f'<rect x="{bay2_x0:g}" y="149" width="{rx2 - bay2_x0:.1f}" height="1.2" fill="{c_ink1}"/>',
         line_l, g_date2,
     ])
 
-    # ---------- Act III: left wing x=24..186 (6 blocks) + right wing x=494..656 (6 blocks) = 12 blocks ----------
+    # ---------- Act III: six blocks on each side of the spotlight ----------
+    (lx0, lx1), (rx0, rx1) = _SIG_WINGS
     raw_langs = list(stats.get("languages") or [])[:4]
     total_w_bytes = sum(int(v) for _, v in raw_langs) or 1
     norm_langs = [(str(k).upper(), (int(v) * 100.0) / total_w_bytes) for k, v in raw_langs]
@@ -3034,7 +3065,6 @@ def _sig_build_data_blocks(
         norm_langs.append(("—", 0.0))
     max_pct = max(1.0, max(p for _, p in norm_langs))
     seg_cols = [theme.accent, c_ink1, theme.accent_alt, c_muted]
-    lx0, lx1 = 24.0, 186.0
     bay_l_w = lx1 - lx0
     g_l_title, _ = _sig_text(ge, glyph_defs, "LANGUAGE SPECTRUM", lx0, 65.2, 8.4, c_ink1, "mono", 0.035, max_w=bay_l_w)
     add(3, "L", lx0, 57.0, lx1, 67.0, [g_l_title])
@@ -3055,12 +3085,11 @@ def _sig_build_data_blocks(
         if b_fill > 0:
             row_parts.append(f'<rect x="{lx0:.1f}" y="{bar_track_y:.1f}" width="{b_fill:.1f}" height="3.4" fill="{theme.accent if idx == 0 else c_ink1}"/>')
         add(3, "L", lx0, ry, lx1, bar_track_y + 3.8, row_parts)
-    g_l_foot, _ = _sig_text(ge, glyph_defs, f"GITHUB.COM/{owner.upper()}", lx0, 164.6, 8.0, c_ink2, "mono", 0.03, max_w=bay_l_w)
+    g_l_foot, _ = _sig_text(ge, glyph_defs, owner_label, lx0, 164.6, 8.0, c_ink2, "mono", 0.03, max_w=bay_l_w)
     add(3, "L", lx0, 149.0, lx1, 169.5, [
         f'<rect x="{lx0:.1f}" y="149.0" width="{bay_l_w:.1f}" height="1.2" fill="{c_ink1}"/>', g_l_foot,
     ])
 
-    rx0, rx1 = 494.0, 656.0
     bay_r_w = rx1 - rx0
     g_r_title, _ = _sig_text(ge, glyph_defs, "GLOBAL METRICS", rx0, 65.2, 8.4, c_ink1, "mono", 0.035, max_w=bay_r_w - 26.0)
     ticks_r = build_slash_ticks(rx1 - 20.0, 57.6, 3, 4.4, 6.6, 2.2, theme.accent, 1.7)
@@ -3081,8 +3110,7 @@ def _sig_build_data_blocks(
             f'<rect x="{cx_m:.1f}" y="{cy_m:.1f}" width="{col_w:.1f}" height="1.4" fill="{theme.accent if idx == 0 else c_ink1}"/>',
             g_lbl, g_val,
         ])
-    date3 = sync_date.strftime("DAILY SYNC · UTC %Y.%m.%d")
-    g_r_foot, _ = _sig_text(ge, glyph_defs, date3, rx1 - 0.5, 164.6, 7.8, c_muted, "mono", 0.025, align="right", max_w=bay_r_w)
+    g_r_foot, _ = _sig_text(ge, glyph_defs, sync_label, rx1 - 0.5, 164.6, 7.8, c_muted, "mono", 0.025, align="right", max_w=bay_r_w)
     add(3, "R", rx0, 149.0, rx1, 169.5, [
         f'<rect x="{rx0:.1f}" y="149.0" width="{bay_r_w:.1f}" height="1.2" fill="{c_ink1}"/>', g_r_foot,
     ])
@@ -3132,7 +3160,7 @@ def _jelly_keyframes(act_ms: float, *, header: bool) -> str:
     impact = 2 * act_ms
     # Reach maximum compression on the first exposure of the V-sign hold.
     scales = (
-        ((.926, 1.049), (1.084, .971), (.967, 1.017), (1.013, .993)) if header else
+        ((.926, 1.049), (_SIG_REBOUND_X, .971), (.967, 1.017), (1.013, .993)) if header else
         ((.84, 1.10), (_ID_REBOUND_X, .945), (.955, 1.028), (1.018, .99))
     )
     stops = [(0, "scale:1"), (impact - _WALL_LEAD_MS, "scale:1")]
@@ -3273,7 +3301,7 @@ def _sig_data_keyframes(blocks: list[_SigDataBlock], paths: list[list[list[float
         if act == 0:
             reveal = 171 + .22 * (cx - _SIG_BAY1[0]) + 19 * down
         elif act == 1:
-            reveal = 141 + .28 * (652 - cx) + 24 * down
+            reveal = 141 + .28 * (_SIG_BAY2[1] - cx) + 24 * down
         elif side < 0:
             reveal = 126 + 100 * down
         else:
@@ -3385,50 +3413,43 @@ def build_signature_svg(
     glyph_defs_joined = "".join(glyph_defs.values())
 
     card_decor = (
-        f'<polygon points="14.0,18.0 190.0,18.0 120.0,72.0 14.0,58.0" fill="{c_alt}" opacity="0.65"/>'
-        f'<polygon points="14.0,142.0 430.0,120.0 418.0,178.5 14.0,178.5" fill="{c_alt}" opacity="0.55"/>'
+        f'<polygon points="24,20 182,20 119,73 24,59" fill="{c_alt}" opacity="0.65"/>'
+        f'<polygon points="24,142 398,121 387,178.5 24,178.5" fill="{c_alt}" opacity="0.55"/>'
     )
-    # Act I right stage: its slanted edge sits +14 px right of the data bay so every Act I block keeps
-    # >= 10 px clear of the purple divider while the character silhouette still owns x >= 431.
+    # The slanted divider stays at least 10 px beyond every row of the cadence bay.
     bg_s1 = (
-        f'<polygon points="438,18 666,18 666,178.5 416,178.5" fill="{theme.stage_dark}"/>'
-        f'<polygon points="416,178.5 438,18 548,106" fill="{theme.stage_mid}"/>'
-        f'<polygon points="548,106 666,18 666,126" fill="{theme.stage_mid}"/>'
-        f'{star4_poly(566, 96, 74, 21, theme.accent)}'
-        f'<g transform="translate(566 96) rotate(45) translate(-566 -96)">{star4_poly(566, 96, 55, 16, theme.accent_alt)}</g>'
-        f'{star4_poly(638, 40, 10, 3, theme.stage_light)}'
-        f'<polygon points="434,18 440,18 418,178.5 412,178.5" fill="{theme.accent}"/>'
+        f'<polygon points="390,20 610,20 610,178.5 368,178.5" fill="{theme.stage_dark}"/>'
+        f'<polygon points="368,178.5 390,20 495,106" fill="{theme.stage_mid}"/>'
+        f'<polygon points="495,106 610,20 610,126" fill="{theme.stage_mid}"/>'
+        f'{star4_poly(510, 96, 74, 21, theme.accent)}'
+        f'<g transform="translate(510 96) rotate(45) translate(-510 -96)">{star4_poly(510, 96, 55, 16, theme.accent_alt)}</g>'
+        f'{star4_poly(582, 42, 10, 3, theme.stage_light)}'
+        f'<polygon points="386,20 392,20 370,178.5 364,178.5" fill="{theme.accent}"/>'
     )
     bg_s2 = (
-        f'<polygon points="14,18 298,18 286,178.5 14,178.5" fill="{theme.stage_dark}"/>'
-        f'<path d="M14 18h160l52 160.5H14Z" fill="{theme.stage_mid}"/>'
-        f'<polygon points="52,178.5 160,18 178,18 70,178.5" fill="{theme.accent}"/>'
-        f'<polygon points="82,178.5 190,18 199,18 91,178.5" fill="{theme.accent_alt}"/>'
-        f'{star4_poly(142, 42, 10, 3, theme.stage_light)}'
-        f'<polygon points="296,18 302,18 290,178.5 284,178.5" fill="{theme.accent_alt}"/>'
+        f'<polygon points="24,20 300,20 288,178.5 24,178.5" fill="{theme.stage_dark}"/>'
+        f'<path d="M24 20h160l52 158.5H24Z" fill="{theme.stage_mid}"/>'
+        f'<polygon points="64,178.5 172,20 190,20 82,178.5" fill="{theme.accent}"/>'
+        f'<polygon points="94,178.5 202,20 211,20 103,178.5" fill="{theme.accent_alt}"/>'
+        f'{star4_poly(154, 44, 10, 3, theme.stage_light)}'
+        f'<polygon points="298,20 304,20 292,178.5 286,178.5" fill="{theme.accent_alt}"/>'
     )
     bg_s3 = (
-        f'<polygon points="190,18 490,18 486,178.5 194,178.5" fill="{theme.stage_dark}"/>'
-        f'<polygon points="196,178.5 250,18 330,18 276,178.5" fill="{theme.accent}" opacity="0.85"/>'
-        f'<polygon points="484,178.5 430,18 350,18 404,178.5" fill="{theme.accent_alt}" opacity="0.80"/>'
-        f'<polygon points="190,178.5 340,98 490,178.5" fill="{theme.stage_mid}" opacity="0.55"/>'
-        f'{star4_poly(340, 90, 62, 17, theme.stage_mid)}'
-        f'{star4_poly(240, 44, 9, 2.8, theme.stage_light)}'
-        f'{star4_poly(446, 146, 9, 2.8, theme.stage_light)}'
+        f'<polygon points="168,20 466,20 462,178.5 172,178.5" fill="{theme.stage_dark}"/>'
+        f'<polygon points="173,178.5 227,20 307,20 253,178.5" fill="{theme.accent}" opacity="0.85"/>'
+        f'<polygon points="461,178.5 407,20 327,20 381,178.5" fill="{theme.accent_alt}" opacity="0.80"/>'
+        f'<polygon points="168,178.5 317,98 466,178.5" fill="{theme.stage_mid}" opacity="0.55"/>'
+        f'{star4_poly(317, 90, 62, 17, theme.stage_mid)}'
+        f'{star4_poly(217, 46, 9, 2.8, theme.stage_light)}'
+        f'{star4_poly(423, 146, 9, 2.8, theme.stage_light)}'
     )
-    frame_border = (
-        f'<rect x="14.0" y="18.0" width="652.0" height="160.5" rx="3" fill="none" '
-        f'stroke="{c_border}" stroke-width="2.4"/>'
-    )
+    frame_border = f'<rect {_SIG_CARD_RECT} fill="none" stroke="{c_border}" stroke-width="2.4"/>'
     clips_defs = (
-        '<clipPath id="sigCardClip"><rect x="14.0" y="18.0" width="652.0" height="160.5" rx="3"/></clipPath>'
+        f'<clipPath id="sigCardClip"><rect {_SIG_CARD_RECT}/></clipPath>'
         '<clipPath id="sigPopClip"><rect x="0" y="0" width="680" height="178.5"/></clipPath>'
     )
     safe_owner = owner.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    # A shorter filter keeps thin details sharp without the extra translucent
-    # rings that inflate the alpha planes of the small signature cels.
-    sig_filter = "HAMMING"
     q_sig = validate_quality(cfg.quality)
     shd, shq, shaq, scd, scq, scaq = (0.0, 0, 0, 0.0, 0, 0) if q_sig >= MAX_QUALITY else _sig_raster_params(q_sig)
 
@@ -3448,7 +3469,7 @@ def build_signature_svg(
             tw_cr = 0 if q_sig >= MAX_QUALITY else max(1, round(cw_c * shd))
             th_cr = 0 if q_sig >= MAX_QUALITY else max(1, round(ch_c * shd))
             st_jobs.append(("s2_crystal", sig_dir / "s2_crystal.webp", tw_cr, th_cr, shq, shaq))
-        st_enc = _encode_webp_batch(st_jobs, resample=sig_filter)
+        st_enc = _encode_webp_batch(st_jobs)
         char_defs.append(f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{st_enc[hk]}"/>')
         char_use_parts.append(f'<use href="#sig_{hk}"/>')
         if act_idx == 2:
@@ -3474,7 +3495,7 @@ def build_signature_svg(
     {"".join(char_defs)}
   </defs>
   <g clip-path="url(#sigCardClip)">
-    <rect x="14.0" y="18.0" width="652.0" height="160.5" fill="{c_bg}"/>
+    <rect {_SIG_CARD_RECT} fill="{c_bg}"/>
     {card_decor}
     {active_bg}
     {"".join(data_static)}
@@ -3517,33 +3538,15 @@ def build_signature_svg(
 
     sv_keys: list[str] = [f"sv{v_idx}_{c_idx:02d}" for v_idx in (1, 2, 3) for c_idx in range(n_sig_trans)]
     sig_jobs: list[tuple[str, Path, int, int, int, int]] = []
-    for hk in ("s1", "s2_body", "s2_crystal", "s3"):
-        _, _, bw_s, bh_s = sig_meta[hk]
-        tw_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bw_s * shd))
-        th_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bh_s * shd))
-        sig_jobs.append((hk, sig_dir / f"{hk}.webp", tw_s, th_s, shq, shaq))
-    for sk in sv_keys:
-        _, _, bw_s, bh_s = sig_meta[sk]
-        tw_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bw_s * scd))
-        th_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bh_s * scd))
-        sig_jobs.append((sk, sig_dir / f"{sk}.webp", tw_s, th_s, scq, scaq))
-    for sk in sig_idle_keys:
-        _, _, bw_s, bh_s = sig_meta[sk]
-        tw_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bw_s * shd))
-        th_s = 0 if q_sig >= MAX_QUALITY else max(1, round(bh_s * shd))
-        sig_jobs.append((sk, sig_dir / f"{sk}.webp", tw_s, th_s, shq, shaq))
-    sig_enc = _encode_webp_batch(sig_jobs, resample=sig_filter)
-
+    for key in (*needed_keys, *sv_keys, *sig_idle_keys):
+        _, _, w, h = sig_meta[key]
+        density, q, aq = (scd, scq, scaq) if key.startswith("sv") else (shd, shq, shaq)
+        sig_jobs.append((key, sig_dir / f"{key}.webp", round(w * density), round(h * density), q, aq))
+    sig_enc = _encode_webp_batch(sig_jobs)
     defs_imgs: list[str] = []
-    for hk in ("s1", "s2_body", "s2_crystal", "s3"):
-        bx, by, bw, bh = sig_meta[hk]
-        defs_imgs.append(f'<image id="sig_{hk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{sig_enc[hk]}"/>')
-    for sk in sv_keys:
-        bx, by, bw, bh = sig_meta[sk]
-        defs_imgs.append(f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{sig_enc[sk]}"/>')
-    for sk in sig_idle_keys:
-        bx, by, bw, bh = sig_meta[sk]
-        defs_imgs.append(f'<image id="sig_{sk}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{sig_enc[sk]}"/>')
+    for key, encoded in sig_enc.items():
+        bx, by, bw, bh = sig_meta[key]
+        defs_imgs.append(f'<image id="sig_{key}" x="{bx}" y="{by}" width="{bw}" height="{bh}" href="data:image/webp;base64,{encoded}"/>')
 
     hold_vis_spans = {i + 1: [(i * _SIG_ACT_MS, t)] for i, t in enumerate(_SIG_STARTS)}
     n_idle_cycles = int(idles_meta.get("n_cycles", 1)) if idles_meta is not None else 1
@@ -3559,23 +3562,26 @@ def build_signature_svg(
         for fk_r, rngs in act_ranges.items():
             all_vis_ranges.setdefault(fk_r, []).extend(rngs)
 
-    vis_kf_blocks: list[str] = []
-    vis_cls_blocks: list[str] = []
-    for sk in ("s1", "s2", "s3", *sig_idle_keys):
-        vis_kf_blocks.append(f"    @keyframes svis_{sk} {{ {_vis_step_from_ranges(all_vis_ranges.get(sk, []), cycle_ms)} }}")
-        vis_cls_blocks.append(f"    .svis-{sk} {{ animation: svis_{sk} {cycle_ms}ms steps(1, end) 0ms infinite; }}")
     for v_idx, t_base in enumerate(_SIG_STARTS, 1):
         for c_idx in range(n_sig_trans):
-            sk = f"sv{v_idx}_{c_idx:02d}"
             f0 = t_base + c_idx * dt_cel
-            vis_kf_blocks.append(f"    @keyframes svis_{sk} {{ {build_vis_step([(f0, f0 + dt_cel)], total=cycle_ms)} }}")
-            vis_cls_blocks.append(f"    .svis-{sk} {{ animation: svis_{sk} {cycle_ms}ms steps(1, end) 0ms infinite; }}")
-
-    hidden_svis_parts = [".svis-s2", ".svis-s3"]
-    if sv_keys:
-        hidden_svis_parts.append(", ".join(f".svis-{sk}" for sk in sv_keys))
-    hidden_svis_parts.extend(f".svis-{sk}" for sk in sig_idle_keys)
-    hidden_svis_sel = ", ".join(hidden_svis_parts)
+            all_vis_ranges[f"sv{v_idx}_{c_idx:02d}"] = [(f0, f0 + dt_cel)]
+    vis_kf_blocks = []
+    vis_cls_blocks = [
+        f'.sig-char-popout [class^="svis-"]{{animation-duration:{cycle_ms}ms;animation-timing-function:step-end;animation-iteration-count:infinite}}'
+    ]
+    # The other drawings start hidden. Only the first layer needs an
+    # explicit return to its visible state at the loop seam.
+    for sk, ranges in all_vis_ranges.items():
+        track = "".join(
+            f"{pct_f(a, cycle_ms)}{{visibility: visible}}{pct_f(b, cycle_ms)}{{visibility: hidden}}"
+            for a, b in ranges
+        )
+        if sk == "s1":
+            track += "100%{visibility: visible}"
+        vis_kf_blocks.append(f"@keyframes svis_{sk}{{{track}}}")
+        vis_cls_blocks.append(f".svis-{sk}{{animation-name:svis_{sk}}}")
+    hidden_svis_sel = '[class^="svis-"]:not(.svis-s1)'
 
     header_tracks = _sig_header_keyframes(header_parts, paths)
     data_tracks = _sig_data_keyframes(blocks, paths)
@@ -3667,16 +3673,16 @@ def build_signature_svg(
     }}
 """
 
-    sig_idle_stage = "\n      ".join(
+    sig_idle_stage = "".join(
         f'<g class="svis-{sk}"><use href="#sig_{sk}"/></g>' for sk in sig_idle_keys
     )
-    defs_joined = "\n    ".join(defs_imgs)
+    defs_joined = "".join(defs_imgs)
     # Persistent Layer 1 rides the pop-out clip above the frame line (and under the character), so
     # its skyline crossings are true 2.5D fly-overs instead of glyphs cut by the inner card frame.
-    header_dynamic = "\n      ".join(
+    header_dynamic = "".join(
         f'<g class="h{i}" transform-origin="{p.x:.1f} {p.y:.1f}">{p.svg}</g>' for i, p in enumerate(header_parts)
     )
-    data_dynamic = "\n      ".join(
+    data_dynamic = "".join(
         f'<g class="b{i}" transform-origin="{b.pivot[0]:.1f} {b.pivot[1]:.1f}"'
         + (' opacity="0"' if b.act != 1 else "")
         + f'>{b.svg}</g>'
@@ -3694,7 +3700,7 @@ def build_signature_svg(
     {defs_joined}
   </defs>
   <g clip-path="url(#sigCardClip)">
-    <rect x="14.0" y="18.0" width="652.0" height="160.5" fill="{c_bg}"/>
+    <rect {_SIG_CARD_RECT} fill="{c_bg}"/>
     {card_decor}
     <g class="sig-bg sig-bg1">{bg_s1}</g>
     <g class="sig-bg sig-bg2">{bg_s2}</g>

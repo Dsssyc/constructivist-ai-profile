@@ -2,7 +2,7 @@
 """Pre-bake 680x180 full-card 3-station 2.5D pop-out signature cels (`sig_cels/`).
 
 Maps a character's banner holds (`holds/`) and 2-koma transition cels (`cels/`) through a smooth
-2D trajectory across the full `680 x 178.5` card stage (`inner card x=14..666, y=18..178.5`), letting
+2D trajectory across the full `680 x 178.5` card stage (`inner card x=24..610, y=20..178.5`), letting
 the silhouette break freely across the left, top, and right card edges: right station (Act I),
 left station (Act II), and dead-center spotlight station (Act III).
 """
@@ -25,9 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CHARS_DIR = REPO_ROOT / "assets/characters"
 
 # Full-card 2.5D pop-out stage for 680x180 daily WebP-cel signature (`sig_cels/*.webp`):
-# Inner card frame is x=14..666, y=18..178.5 (left/top/right 2.5D skyline margins).
-STAGE_X0 = 0.0
-STAGE_Y0 = 0.0
+# Inner card frame is x=24..610, y=20..178.5 (left/top/right 2.5D skyline margins).
 STAGE_W = 680.0
 STAGE_H = 178.5
 
@@ -46,7 +44,8 @@ ID_CRYS_W = 68.0
 SIG_CEL_COUNT = 12
 # Keep the master above the highest resized tier. At quality 100 the renderer
 # embeds these WebPs directly instead of resampling or recompressing them.
-SIG_CEL_RETINA = 1.25
+SIG_HOLD_RETINA = 1.95
+SIG_CEL_RETINA = 1.50
 ID_CEL_COUNT = 4
 ID_RET_STATIC = 1.46
 
@@ -60,7 +59,7 @@ def _sample_interior_cel_indices(n_total: int, n_pick: int) -> list[int]:
     return [round((j + 1) * (n_total - 1) / float(n_pick + 1)) for j in range(n_pick)]
 
 # Per-character signature hold placements:
-# - `sig_holds`: 680x180 daily telemetry signature (card x=14..666, y=18..178.5)
+# - `sig_holds`: 680x180 daily telemetry signature (card x=24..610, y=20..178.5)
 # - `id_holds`:  548x142 evergreen identity signature (card x=18..478, y=42..136)
 CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
     "01_gemini": {
@@ -68,15 +67,14 @@ CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
         "banner_hold_ty": -20.56,
         "banner_hold_sc": 0.44,
         # Full-card three-station 2.5D pop-out holds (`source_px * scale + (tx, ty)`):
-        # Act I right bay (x_min >= 426, tail breaks x > 666, ears/ahoge break y < 18);
-        # Act II left bay (tail breaks x < 14, body + twin crystal stay x_max <= 300) with 1.066x head-size
-        # compensation for the smaller head in the pouncing pose;
-        # Act III dead-center V-sign spotlight (corridor x in [192, 488] for y >= 22, V-sign breaks y < 18).
+        # Match head widths with 1.066x compensation for the pouncing pose.
+        # Allow for the widest breeze pose and the leftward drop shadow.
         "sig_holds": {
-            1: (386.9, -9.3, 0.236),
-            2: (-26.8, -21.0, 0.2516),
-            3: (159.58, -8.8, 0.236),
+            1: (324.5, -7.0, 0.236),
+            2: (-12.6, -19.6, 0.2516),
+            3: (136.58, -7.5, 0.236),
         },
+        "sig_crystal_dx": -8.0,  # Clear the repository heading throughout the star's bob.
         # Leave the ear tips and V-sign above the roof. Match the daily card's
         # 1.066x compensation in Act II and keep its floating stars on a separate layer.
         "id_holds": {
@@ -92,7 +90,8 @@ CHAR_SIG_SPECS: dict[str, dict[str, object]] = {
         # Sample the drawings by action beats. The last six v3 drawings already hold the perch.
         # Heights are extrema of the face path in signature pixels, timed in fractions of the flight.
         "sig_cel_picks": {
-            1: (0, 2, 3, 4, 5, 6, 7, 10, 12, 14, 15, 17),
+            # Land on the complete curl. Drawing 17 already has a flat cut in the source.
+            1: (0, 2, 3, 4, 5, 6, 7, 10, 12, 14, 15, 19),
             2: (0, 1, 2, 3, 5, 6, 7, 10, 11, 13, 16, 18),
             3: (1, 3, 5, 7, 8, 10, 12, 15, 17, 19, 21, 23),
         },
@@ -167,6 +166,25 @@ def _match_cel_tone(rgba: np.ndarray, target: np.ndarray) -> None:
     rgba[mask, :3] = np.rint(np.clip(rgb + weight[:, None] * delta, 0, 255)).astype(np.uint8)
 
 
+def _sample_window(
+    src: Image.Image, left: float, top: float, right: float, bottom: float, size: tuple[int, int],
+) -> Image.Image:
+    """Sample a fractional source window once, padding outside the drawing with transparency."""
+    x0, y0 = math.floor(left), math.floor(top)
+    window = src.crop((x0, y0, math.ceil(right), math.ceil(bottom)))
+    box = (left - x0, top - y0, right - x0, bottom - y0)
+    return window.convert("RGBa").resize(size, Image.Resampling.LANCZOS, box).convert("RGBA")
+
+
+def _smoothstep(u: float) -> float:
+    return u * u * (3 - 2 * u)
+
+
+def _arc_height(arc: list[tuple[float, float]], u: float) -> float:
+    (ta, ya), (tb, yb) = next(pair for pair in zip(arc, arc[1:]) if u <= pair[1][0])
+    return ya + (yb - ya) * _smoothstep((u - ta) / (tb - ta))
+
+
 def _warp_crop_encode(
     src_rgba: np.ndarray,
     bx: float,
@@ -181,56 +199,50 @@ def _warp_crop_encode(
     out_webp: Path,
     tmp_dir: Path,
     *,
-    moving: bool = False,
+    travel: tuple[float, float, float] | None = None,
 ) -> list[float]:
-    """Warp premultiplied RGBA, crop the visible silhouette and encode the WebP."""
-    # Travel continues on either side of the exposure midpoint. Leave enough overscan
-    # for half a cel of motion so the moving crop never lifts off the floor or side wall.
-    margin_x, margin_y = (22, 12) if moving else (0, 0)
-    W = round((STAGE_W + 2 * margin_x) * retina)
-    H = round((STAGE_H + margin_y) * retina)
-    arr = src_rgba.astype(np.float32)
-    a = arr[:, :, 3:4] / 255.0
-    pm = np.concatenate([arr[:, :, :3] * a, arr[:, :, 3:4]], axis=2)
+    """Register the full silhouette before sampling. Only the floor may crop a drawing."""
+    src = Image.fromarray(src_rgba)
+    scale = M * sc_banner
+    x, y = M * bx + tx, M * by + ty
+    height = STAGE_H
+    if travel is not None:
+        dx_min, dx_max, dy_min = travel
+        # Include the shadow, filter footprint and rounding of CSS keyframe times.
+        inset = 4.5
+        bounds = src.getchannel("A").getbbox()
+        if not bounds:
+            raise ValueError(f"Empty transition drawing: {out_webp.name}")
+        left, top, right, _ = bounds
+        min_x = inset - dx_min - scale * left
+        max_x = STAGE_W - inset - dx_max - scale * right
+        if min_x > max_x:
+            raise ValueError(f"Transition too wide for its exposure: {out_webp.name}")
+        x = max(min_x, min(x, max_x))
+        y = max(y, inset - dy_min - scale * top)
+        # Leave real pixels below the floor for the highest point of the exposure.
+        height += 1 - dy_min
 
-    tot_sc = M * sc_banner * retina
-    tx_o = (M * bx + tx - STAGE_X0 + margin_x) * retina
-    ty_o = (M * by + ty - STAGE_Y0) * retina
-    mat = np.array([[tot_sc, 0.0, tx_o], [0.0, tot_sc, ty_o]], dtype=np.float32)
-    interp = cv2.INTER_AREA if tot_sc < 1.0 else cv2.INTER_LANCZOS4
-    warped = cv2.warpAffine(
-        pm,
-        mat,
-        (W, H),
-        flags=interp,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0.0, 0.0, 0.0, 0.0),
+    # Round the sampling window outwards without stretching each drawing to
+    # a different effective scale as the amount of floor overscan varies.
+    w, h = math.ceil(STAGE_W * retina), math.ceil(height * retina)
+    tile = _sample_window(src, -x / scale, -y / scale, (w / retina - x) / scale, (h / retina - y) / scale, (w, h))
+    rgba = np.array(tile)
+    rgba[rgba[:, :, 3] <= 10] = 0
+    rgba[rgba[:, :, 3] >= 245, 3] = 255
+    tile = Image.fromarray(rgba)
+    bounds = tile.getchannel("A").getbbox()
+    if not bounds or bounds[0] == 0 or bounds[1] == 0 or bounds[2] == tile.width:
+        raise ValueError(f"Empty or clipped signature silhouette: {out_webp.name}")
+    x0, y0, x1, y1 = bounds
+    x0, y0, x1, y1 = x0 - 1, y0 - 1, x1 + 1, min(tile.height, y1 + 1)
+    crop = _face_spotlight_sharpen(
+        tile.crop((x0, y0, x1, y1)),
+        face_amount=.24 if travel else .38,
+        body_amount=.06 if travel else .10,
     )
-
-    # No left-diagonal clip! Full character silhouette breaks freely out across the diagonal divider,
-    # top card roof (y < 18), and right card border (x > 672), clipped only at bottom floor y = STAGE_H (178).
-    wa = warped[:, :, 3:4] / 255.0
-    rgb = np.where(wa > 1e-3, warped[:, :, :3] / np.maximum(wa, 1e-3), 0.0)
-    rgba = np.concatenate(
-        [np.clip(np.round(rgb), 0, 255), np.clip(np.round(warped[:, :, 3:4]), 0, 255)],
-        axis=2,
-    ).astype(np.uint8)
-    rgba[rgba[:, :, 3] < 4] = 0
-
-    ys, xs = np.where(rgba[:, :, 3] > 0)
-    if len(xs) == 0:
-        crop = np.zeros((2, 2, 4), dtype=np.uint8)
-        x0, y0, x1, y1 = 0, 0, 2, 2
-    else:
-        x0 = max(0, int(xs.min()) - 1)
-        y0 = max(0, int(ys.min()) - 1)
-        x1 = min(W, int(xs.max()) + 2)
-        y1 = min(H, int(ys.max()) + 2)
-        crop = rgba[y0:y1, x0:x1].copy()
-        crop[crop[:, :, 3] == 0, :3] = 0
-
     png_p = tmp_dir / f"{out_webp.stem}.png"
-    Image.fromarray(crop, "RGBA").save(png_p)
+    crop.save(png_p)
     subprocess.run(
         [
             "cwebp",
@@ -249,8 +261,8 @@ def _warp_crop_encode(
         check=True,
     )
     return [
-        round(STAGE_X0 - margin_x + x0 / retina, 2),
-        round(STAGE_Y0 + y0 / retina, 2),
+        round(x0 / retina, 2),
+        round(y0 / retina, 2),
         round((x1 - x0) / retina, 2),
         round((y1 - y0) / retina, 2),
     ]
@@ -285,11 +297,11 @@ IDLE_2X_FILENAMES: dict[str, str] = {
 
 def bake_character_signature_cels(
     variant_id: str,
-    hold_retina: float = 1.36,
+    hold_retina: float = SIG_HOLD_RETINA,
     cel_retina: float = SIG_CEL_RETINA,
-    hold_q: int = 80,
-    cel_q: int = 76,
-    cel_alpha_q: int = 89,
+    hold_q: int = 84,
+    cel_q: int = 78,
+    cel_alpha_q: int = 90,
     cels_2x_cache: Path | None = None,
     idles_2x_cache: Path | None = None,
 ) -> None:
@@ -341,6 +353,8 @@ def bake_character_signature_cels(
         # 1. Bake 4 crisp Retina hold layers
         for hk, (k, rgba) in hold_rgba.items():
             mk, txk, tyk = t_holds[k]
+            if hk == "s2_crystal":
+                txk += float(spec["sig_crystal_dx"])  # type: ignore[arg-type]
             sig_meta[hk] = _warp_crop_encode(
                 rgba,
                 b_tx[k],
@@ -401,23 +415,24 @@ def bake_character_signature_cels(
                 vk = f"v{v_idx}_{src_idx:02d}"
                 cache = cels_2x_cache / f"{vk}.png" if cels_2x_cache else None
                 rgba, bx, by, sc = _load_frame_preferring_2x_png(cel_dir / f"{vk}.webp", cels_meta[vk], cache)
-                cx, cy, top = _head_center_and_top(rgba, bx, by, sc)
+                cx, cy, _ = _head_center_and_top(rgba, bx, by, sc)
                 cx, cy = pivots.get((v_idx, src_idx), (cx, cy))
                 u = (j + .5) / SIG_CEL_COUNT
-                progress = u * u * (3 - 2 * u)
+                progress = _smoothstep(u)
                 _match_cel_tone(rgba, (1 - progress) * tones[v_idx] + progress * tones[nxt])
                 x = x0 + (x1 - x0) * progress
-                (ta, ya), (tb, yb) = next(pair for pair in zip(arc, arc[1:]) if u <= pair[1][0])
-                t = (u - ta) / (tb - ta)
-                y = ya + (yb - ya) * t * t * (3 - 2 * t)
+                y = _arc_height(arc, u)
                 origins.append([round(x, 2), round(y, 2)])
                 scale = m0 + (m1 - m0) * progress
-                # Preserve the silhouette at the skyline even on a high hair toss.
-                ty = max(y - scale * cy, 2 - scale * top)
+                # Horizontal travel is monotone. Each vertical segment is monotone
+                # too, but an exposure can straddle an apex or a landing.
+                a, b = j / SIG_CEL_COUNT, (j + 1) / SIG_CEL_COUNT
+                dx = [(x1 - x0) * (_smoothstep(t) - progress) for t in (a, b)]
+                highest = min(_arc_height(arc, a), _arc_height(arc, b), *(v for t, v in arc if a < t < b))
                 sv_key = f"sv{v_idx}_{j:02d}"
                 sig_meta[sv_key] = _warp_crop_encode(
-                    rgba, bx, by, sc, scale, x - scale * cx, ty, cel_retina, cel_q, cel_alpha_q,
-                    out_dir / f"{sv_key}.webp", td, moving=True,
+                    rgba, bx, by, sc, scale, x - scale * cx, y - scale * cy, cel_retina, cel_q, cel_alpha_q,
+                    out_dir / f"{sv_key}.webp", td, travel=(min(dx), max(dx), highest - y),
                 )
             flights.append({"x": [round(x0, 2), round(x1, 2)], "arc": arc, "origins": origins})
 
@@ -489,11 +504,8 @@ def _warp_id_sub_tile(
     left = (sub_x0 - tx - M * bx) / scale
     top = (-ty - M * by) / scale
     right, bottom = left + sub_w / scale, top + ID_SVG_H / scale
-    x0, y0 = math.floor(left), math.floor(top)
-    src = Image.fromarray(src_rgba).crop((x0, y0, math.ceil(right), math.ceil(bottom)))
-    box = (left - x0, top - y0, right - x0, bottom - y0)
     size = round(sub_w * ret), round(ID_SVG_H * ret)
-    tile = src.convert("RGBa").resize(size, Image.Resampling.LANCZOS, box).convert("RGBA")
+    tile = _sample_window(Image.fromarray(src_rgba), left, top, right, bottom, size)
     floor = round(ID_FLOOR_Y * tile.height / ID_SVG_H)
     tile.paste((0, 0, 0, 0), (0, floor, tile.width, tile.height))
     # Discard the near-transparent and near-opaque ripples around hard outlines.
@@ -768,7 +780,7 @@ def _bake_identity_webp_strips(
 def main() -> None:
     ap = argparse.ArgumentParser(description="Pre-bake 680x180 full-card roaming signature mini-cels & <=200KB unsplit identity strips.")
     ap.add_argument("--character", default="01_gemini", choices=tuple(CHAR_SIG_SPECS.keys()))
-    ap.add_argument("--hold-retina", type=float, default=1.36)
+    ap.add_argument("--hold-retina", type=float, default=SIG_HOLD_RETINA)
     ap.add_argument("--cel-retina", type=float, default=SIG_CEL_RETINA)
     ap.add_argument("--cels-2x-cache", type=Path, default=None, help="Optional lossless 2080x860 2x PNG cache for cels.")
     ap.add_argument("--idles-2x-cache", type=Path, default=None, help="Optional lossless 2080x860 2x PNG cache for idles.")
